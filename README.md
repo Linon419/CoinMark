@@ -1,49 +1,51 @@
-# CoinMark（CoinArch）
+# CoinMark — 个人极简交易工作台
 
-一个面向 **Binance Spot + USDT-M Futures** 的市场数据聚合与异动监控项目：
-- 全量订阅 `*USDT` 交易对的 `aggTrade` WebSocket（Spot + Swap 两套连接池）
-- 按时间桶（默认 `15m/1h/1d`）聚合成交额，并严格拆分 **主动买入/主动卖出成交额**
-- 提供 CoinArchBot 榜单 API：
-  - 持仓与市值比例排行（`OI Notional / Market Cap`，市值默认取 Binance 网页端 bapi 并标注来源）
-  - 当前资金费率 Top15（`premiumIndex.lastFundingRate`）
-  - 多空量能排行（`taker_buy/sell notional` 相对历史均值的倍数）
+已彻底移除 `ClickHouse`、`Redis`、`NATS`、`collector-go`、`ingest-go` 及全市场山寨扫描等重型/噪音组件。
+当前仅保留 **单 Go 后端 (`apps/api-go`) + 单 SQLite 文件 + 简洁 React 前端 (`apps/web`)**，聚焦 4 个高信噪比交易模块：
 
-## 快速开始（本地）
+## 核心功能
 
-前置：
-- 推荐：Docker Desktop（最接近线上：PostgreSQL + Redis）
-- 如果你当前机器没有 Docker，也可以先用 SQLite 模式跑通（用于开发/演示，不建议当作线上方案）
+1. **资金与存量 (`/`)**
+   - **交易所存量监控**：币安 `BTC` / `ETH`（DeFiLlama PoR + 链上冷钱包脉冲）与 Hyperliquid `USDC` 桥存量 / `UBTC` / `UETH` 现货托管存量，支持时间区间切换、自定义 1H 异动阈值与 30 日 `2.2σ` 统计异动判定。
+   - **美国现货 ETF 每日资金流**：保留 SoSoValue 同步与 5 日 / 20 日净流入汇总面板。
+2. **加密期权大变盘雷达 (`/crypto-options`)**
+   - 覆盖 `BTC` / `ETH`（Deribit + Binance 公开 API，无需 Key）：
+     - ① 做市商 `GEX` 行权价分布、`Gamma Flip`（零 Gamma 翻转线）、`Put Wall / Call Wall`、`Max Pain`
+     - ② `DVOL` 90 日分位 + `4H` 挤压破轨（V79 逻辑：`BB/KC` 挤压 L1/L2、`BBW% ≤ 1.8%`、实体收盘破轨点火 + 买方甜点判定）
+     - ③ `IV` 期限结构曲线与「期限倒挂」检测
+     - ④ `25D Skew` 偏斜度 + Deribit 大宗/大额期权成交榜
+3. **美股期权全链扫描 (`/us-options`)**
+   - 基于 CBOE 免费全期权链接口（含实时希腊字母，无需 API Key）：
+     - 顶部 `^VIX` 恐慌指数 + 可自定义的美股观察池（默认 `SPY, QQQ, IBIT, NVDA, TSLA, AAPL, MSFT, META, AMZN, AMD, COIN, MSTR`）
+     - 批量扫描 `IV30`、`Net GEX`、`Gamma Flip`、`Put/Call Wall`、`IV` 期限倒挂、`25D Skew`、`P/C` 成交比、以及 **UOA 异动大单（Vol/OI 爆发 + 高权利金）**
+     - 支持点击任意标的或直接输入任意美股代码查看完整期权雷达
+4. **期权组合实盘追踪 & 策略计算器 (`/positions`)**
+   - 同时支持 **币安加密期权** 与 **美股 CBOE 期权** 多腿组合：
+     - 支持从实时合约链下拉选腿，内置垂直价差/裸买/螃蟹模板与保存前实时试算
+     - 自动拆解每条腿及合并后的 **真实净成本、当前净值/盈亏/ROI、内在价值 vs 被暂扣时间价值、净 Delta / 每日 Theta 收租 / 净 Vega / 真实有效杠杆（Omega）**、到期满额进度与 T+0/到期盈亏曲线图
+     - 支持设置组合净值止盈/预警线，触发后推送 Telegram
+5. **轻量 Telegram 推送**
+   - 右上角「TG 推送」抽屉一键配置各模块开关、美股 UOA 推送门槛、测试发送与最近推送日志，内置 SQLite 冷却去重防刷屏。
 
-启动：
-1. 复制环境变量示例：
-   - `copy CoinMark\.env.example CoinMark\.env`
-2. 启动：
-   - `cd CoinMark`
-   - `docker compose -f infra\docker-compose.yml up -d --build`
-3. 健康检查：
-   - `http://localhost:8000/healthz`
+## 本地快速启动
 
-## 目录结构
+```bash
+# 1. 启动后端（自动创建 ./data/coinmark.db）
+cd apps/api-go
+go run ./cmd/api
 
-- `apps/api-go`：Go API 服务（HTTP + Hub + Telegram）
-- `apps/collector-go`：Go 行情采集（Spot/Swap WebSocket -> NATS）
-- `apps/ingest-go`：Go 消费入库（NATS -> SQLite/ClickHouse）
-- `apps/web`：前端（Vite + React，最小可视化页面）
-- `infra`：docker-compose、Nginx 等
-- `docs`：设计文档与部署文档
+# 2. 另开终端启动前端（默认代理 /api 到 http://localhost:8000）
+cd apps/web
+npm install
+npm run dev
+```
 
-## 指标口径声明（重要）
+打开浏览器访问 `http://localhost:5173`。
 
-本项目所有展示指标必须来自 Binance 官方 API/WebSocket 原始字段，或对其做可验证聚合；不使用“资金流入/资金往来”等误导性表述。
+## Docker 部署（仅 2 个轻量容器）
 
-“市值（Market Cap）”默认使用 Binance 网页端未文档化接口计算（`market_cap ~= cs * c`），该来源**不保证稳定**，系统中会标注 `market_cap_source` 与更新时间；你也可以替换为 CoinGecko/CMC 等更稳定的数据源。
-
-## 已实现 API（MVP）
-
-- `GET /healthz`
-- `GET /api/symbol/getpairs?market=spot|swap`
-- `GET /api/aggregate/basicinfo?market=spot|swap&limit=50`
-- `GET /api/kline/GetKlines?market=spot|swap&symbol=BTCUSDT&interval=1h&limit=200`
-- `GET /api/bot/fundingRateTop?limit=15&order=abs|desc|asc`
-- `GET /api/bot/longShortVolumeRank?market=spot|swap&bucket=15m|1h|1d&limit=10`
-- `GET /api/bot/oiMarketCapRank?limit=15`
+```bash
+cp .env.example .env
+# 按需填写 SOSOVALUE_API_KEY / TG_NOTIFY_BOT_TOKEN / TG_NOTIFY_CHAT_ID
+docker compose -f infra/docker-compose.yml up -d --build
+```

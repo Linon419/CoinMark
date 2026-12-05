@@ -1,9 +1,8 @@
-﻿import { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
-import { Space, Switch, Typography } from "@arco-design/web-react";
+import { Button, Space, Switch, Typography } from "@arco-design/web-react";
 import coinmarkLogo from "./assets/coinmark.svg";
-import NotificationCenter from "./components/NotificationCenter";
-import { useNotificationCenter } from "./stores/notificationCenter";
+import AlertDrawer from "./components/AlertDrawer";
 
 type ThemeMode = "light" | "dark";
 
@@ -12,18 +11,24 @@ const API_BASE = (import.meta as any).env?.VITE_API_BASE || "";
 function getInitialTheme(): ThemeMode {
   const saved = localStorage.getItem("coinmark_theme");
   if (saved === "light" || saved === "dark") return saved;
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return "dark";
 }
 
 function applyTheme(theme: ThemeMode) {
   document.documentElement.dataset.theme = theme;
+  if (theme === "dark") {
+    document.body.setAttribute("arco-theme", "dark");
+  } else {
+    document.body.removeAttribute("arco-theme");
+  }
 }
 
 export default function App() {
   const { Title, Text } = Typography;
   const [apiOk, setApiOk] = useState<boolean | null>(null);
+  const [tgConfigured, setTgConfigured] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
-  const { hubStatus } = useNotificationCenter();
+  const [alertOpen, setAlertOpen] = useState(false);
 
   useEffect(() => {
     applyTheme(theme);
@@ -35,12 +40,16 @@ export default function App() {
       try {
         const r = await fetch(`${API_BASE}/healthz`);
         setApiOk(r.ok);
+        if (r.ok) {
+          const j = await r.json();
+          setTgConfigured(Boolean(j.tg_configured));
+        }
       } catch {
         setApiOk(false);
       }
     };
     ping();
-    const t = setInterval(ping, 15000);
+    const t = setInterval(ping, 20000);
     return () => clearInterval(t);
   }, []);
 
@@ -52,36 +61,26 @@ export default function App() {
             <img className="cm-logo" src={coinmarkLogo} alt="" aria-hidden="true" />
             <div>
               <Title heading={4} style={{ margin: 0 }}>
-                CoinMark（CoinArch）
+                CoinMark
               </Title>
-              <Text className="cm-muted">数据源：Binance Spot + USDT-M Futures（指标严格可追溯）</Text>
+              <Text className="cm-muted" style={{ fontSize: 12 }}>
+                个人交易工作台 · 交易所存量 · ETF资金流 · 加密 & 美股期权雷达
+              </Text>
             </div>
           </div>
 
           <Space size="medium" className="cm-nav">
             <NavLink to="/" end className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              主页
+              资金与存量
             </NavLink>
-            <NavLink to="/intraday/BTCUSDT" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              日内看盘
+            <NavLink to="/crypto-options" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
+              加密期权雷达
             </NavLink>
-            <NavLink to="/anomalies" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              异动统计
+            <NavLink to="/us-options" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
+              美股期权扫描
             </NavLink>
-            <NavLink to="/signal-lab" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              SignalLab
-            </NavLink>
-            <NavLink to="/boll-pump" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              BOLL扫描
-            </NavLink>
-            <NavLink to="/boll-squeeze" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              布林回踩
-            </NavLink>
-            <NavLink to="/ema-pullback" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              EMA回踩
-            </NavLink>
-            <NavLink to="/potential" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
-              潜力区
+            <NavLink to="/positions" className={({ isActive }) => `cm-navLink ${isActive ? "cm-navLink--active" : ""}`}>
+              期权组合追踪
             </NavLink>
           </Space>
 
@@ -91,16 +90,13 @@ export default function App() {
               <span className="cm-muted">API</span>
               <span className="cm-number--mono">{apiOk === null ? "检测中" : apiOk ? "在线" : "离线"}</span>
             </span>
-            <span className="cm-pill" title="Hub 连接状态">
-              <span className={`cm-dot ${hubStatus === "connected" ? "cm-dot--ok" : "cm-dot--bad"}`} />
-              <span className="cm-muted">Hub</span>
-              <span className="cm-number--mono">{hubStatus === "connected" ? "在线" : hubStatus === "reconnecting" ? "重连" : hubStatus === "connecting" ? "连接" : "离线"}</span>
+            <Button size="small" type="outline" onClick={() => setAlertOpen(true)}>
+              TG 推送{tgConfigured ? " ✓" : ""}
+            </Button>
+            <span className="cm-pill" title="夜间模式">
+              <span className="cm-muted">暗色</span>
+              <Switch size="small" checked={theme === "dark"} onChange={(v) => setTheme(v ? "dark" : "light")} />
             </span>
-            <span className="cm-pill" title="主题">
-              <span className="cm-muted">夜间</span>
-              <Switch checked={theme === "dark"} onChange={(v) => setTheme(v ? "dark" : "light")} />
-            </span>
-            <NotificationCenter />
           </Space>
         </div>
       </div>
@@ -108,6 +104,8 @@ export default function App() {
       <div className="cm-content">
         <Outlet />
       </div>
+
+      <AlertDrawer visible={alertOpen} onClose={() => setAlertOpen(false)} />
     </div>
   );
 }

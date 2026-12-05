@@ -5,25 +5,19 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/http/pprof"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
-	"coinmark/api-go/internal/binance"
 	"coinmark/api-go/internal/config"
 	"coinmark/api-go/internal/handler"
-	"coinmark/api-go/internal/hub"
-	"coinmark/api-go/internal/marketstate"
 	"coinmark/api-go/internal/migration"
-	"coinmark/api-go/internal/model"
-	chrepo "coinmark/api-go/internal/repo/ch"
-	redisrepo "coinmark/api-go/internal/repo/redis"
 	"coinmark/api-go/internal/repo/sqlite"
-	"coinmark/api-go/internal/telegram"
+	"coinmark/api-go/internal/service"
 )
 
 func main() {
@@ -35,11 +29,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if cfg.PprofAddr != "" {
-		go servePprof(cfg.PprofAddr)
-	}
-
-	// SQLite
+	// Single lightweight SQLite store (zero ClickHouse / Redis / NATS!)
 	sqliteStore, err := sqlite.Open(cfg.DatabaseURL)
 	if err != nil {
 		log.Fatalf("sqlite: %v", err)
@@ -49,67 +39,84 @@ func main() {
 	if err := migration.Migrate(ctx, sqliteStore); err != nil {
 		log.Fatalf("migration: %v", err)
 	}
-	log.Println("sqlite: migrations applied")
+	log.Printf("sqlite: ready (%s)", cfg.DatabaseURL)
 
-	// ClickHouse
-	var chClient *chrepo.Client
-	if cfg.ClickHouseURL != "" {
-		chClient, err = chrepo.New(cfg.ClickHouseURL, cfg.ClickHouseDB, cfg.ClickHouseUser, cfg.ClickHousePassword)
-		if err != nil {
-			log.Fatalf("clickhouse: %v", err)
+	// Lightweight Telegram Alert Engine + periodic alert log cleanup
+	alerts := service.NewAlertService(sqliteStore, cfg.TGEnabled, cfg.TGNotifyBotToken, cfg.TGNotifyChatID)
+	go func() {
+		alerts.PruneOldLogs(ctx, 30)
+		t := time.NewTicker(24 * time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				alerts.PruneOldLogs(ctx, 30)
+			}
 		}
-		log.Println("clickhouse: connected")
+	}()
+
+	// 1. Exchange Reserve Monitor (Binance + Hyperliquid)
+	reserves := service.NewReserveService(sqliteStore, cfg.ReserveFullSyncSec, cfg.ReserveFastSyncSec)
+	reserves.SetOnAnomaly(alerts.NotifyReserveAnomaly)
+	reserves.Start(ctx)
+
+	// 2. US Spot Crypto ETF Daily Flows (SoSoValue)
+	etfStopCh := make(chan struct{})
+	if cfg.SoSoValueAPIKey != "" || cfg.FlareSolverrURL != "" {
+		var apiAssets, pageAssets []string
+		if cfg.SoSoValueAPIKey != "" {
+			for _, a := range strings.Split(cfg.EtfFlowAssets, ",") {
+				if t := strings.TrimSpace(a); t != "" {
+					apiAssets = append(apiAssets, t)
+				}
+			}
+		}
+		if cfg.FlareSolverrURL != "" {
+			for _, a := range strings.Split(cfg.EtfFlowPageAssets, ",") {
+				if t := strings.TrimSpace(a); t != "" {
+					pageAssets = append(pageAssets, t)
+				}
+			}
+		}
+		go service.RunEtfFlowSync(ctx, sqliteStore, cfg.SoSoValueAPIKey, apiAssets, cfg.FlareSolverrURL, pageAssets, etfStopCh)
 	}
 
-	// Redis
-	redisStore, err := redisrepo.Open(cfg.RedisURL)
-	if err != nil {
-		log.Fatalf("redis: %v", err)
-	}
-	defer redisStore.Close()
-	log.Println("redis: connected")
+	// 3. Crypto Options Radar (Deribit + Binance 4H Squeeze V79)
+	cryptoOpts := service.NewCryptoOptionsService()
+	cryptoOpts.SetOnAlert(alerts.NotifyCryptoRadar)
+	cryptoOpts.Start(ctx)
 
-	// Binance
-	bnClient := binance.NewClient()
-	log.Println("binance: client ready")
+	// 4. US Equity Options Scanner (CBOE)
+	usOpts := service.NewUSOptionsService(sqliteStore, cfg.USWatchlistDefault)
+	usOpts.SetOnAlert(alerts.NotifyUSDetail)
+	usOpts.Start(ctx)
 
-	// 内存市场状态
-	var marketState *marketstate.State
-	if cfg.MarketStateEnabled && chClient != nil {
-		marketState = marketstate.New(1440)
-		go runMarketState(ctx, cfg, chClient, marketState)
-	}
+	// 5. Options Portfolio Tracker & Calculator
+	portfolio := service.NewPortfolioService(sqliteStore, usOpts, alerts)
+	portfolio.StartAlertMonitor(ctx)
 
-	// Hub runtime
-	hubRT := hub.NewRuntime(cfg, sqliteStore, chClient, bnClient)
-	hubRT.SetMarketState(marketState)
-	hubRT.Start(ctx)
-	defer hubRT.Stop()
-
-	// Gin
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
 
 	handler.RegisterRoutes(r, &handler.Deps{
-		Cfg:   cfg,
-		Store: sqliteStore,
-		CH:    chClient,
-		BN:    bnClient,
-		Hub:   hubRT,
+		AppCtx:        ctx,
+		Cfg:           cfg,
+		Store:         sqliteStore,
+		Reserves:      reserves,
+		CryptoOptions: cryptoOpts,
+		USOptions:     usOpts,
+		Portfolio:     portfolio,
+		Alerts:        alerts,
 	})
-
-	_ = redisStore
-
-	// Telegram
-	tgStopCh := make(chan struct{})
-	telegram.Start(ctx, cfg, sqliteStore, chClient, bnClient, redisStore, tgStopCh)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	srv := &http.Server{Addr: addr, Handler: r}
 
 	go func() {
-		log.Printf("api: listening on %s", addr)
+		log.Printf("api: listening on http://%s", addr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("api: %v", err)
 		}
@@ -117,7 +124,7 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("api: shutting down...")
-	close(tgStopCh)
+	close(etfStopCh)
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutCancel()
@@ -125,40 +132,4 @@ func main() {
 		log.Printf("api: shutdown error: %v", err)
 	}
 	log.Println("api: stopped")
-}
-
-// runMarketState 运行内存市场状态；出错（如 NATS 不可用）时 30 秒后重新加载，期间相关扫描自动回退到 ClickHouse。
-func runMarketState(ctx context.Context, cfg *config.Config, ch *chrepo.Client, ms *marketstate.State) {
-	msCfg := marketstate.Config{
-		NATSURL: cfg.MarketStateNATSURL,
-		Stream:  cfg.MarketStateNATSStream,
-		Subject: cfg.MarketStateNATSSubject,
-		Markets: []string{"swap", "spot"},
-	}
-	load := func(ctx context.Context, market string, fromMs, toMs int64) ([]model.CHTradeRow, error) {
-		return ch.QueryTradeBuckets(ctx, market, "", nil, "1m", fromMs, toMs, "asc", 0)
-	}
-	for {
-		if err := ms.Run(ctx, msCfg, load); err != nil {
-			log.Printf("marketstate: %v (30s 后重试)", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(30 * time.Second):
-		}
-	}
-}
-
-// servePprof 单独端口提供 /debug/pprof（不挂在对外的 API 路由上），用于查内存占用。
-func servePprof(addr string) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/debug/pprof/", pprof.Index)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	log.Printf("pprof: listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Printf("pprof: %v", err)
-	}
 }

@@ -8,66 +8,35 @@ import (
 	"coinmark/api-go/internal/repo/sqlite"
 )
 
-func TestMigrateAddsNotifyCategoryColumnsToExistingTGNotifyPrefs(t *testing.T) {
-	ctx := context.Background()
-	store, err := sqlite.Open(filepath.Join(t.TempDir(), "app.db"))
+func TestMigrate(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	defer store.Close()
 
-	_, err = store.DB.Exec(`CREATE TABLE tg_notify_prefs (
-		chat_id BIGINT PRIMARY KEY,
-		market_anomaly_enabled BOOLEAN NOT NULL DEFAULT 1,
-		whale_wall_enabled BOOLEAN NOT NULL DEFAULT 0,
-		signal_lab_enabled BOOLEAN NOT NULL DEFAULT 0,
-		mute_all BOOLEAN NOT NULL DEFAULT 0,
-		updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-	)`)
-	if err != nil {
-		t.Fatalf("create old prefs table: %v", err)
-	}
-
-	if err := Migrate(ctx, store); err != nil {
-		t.Fatalf("migrate old schema: %v", err)
-	}
-	if err := Migrate(ctx, store); err != nil {
-		t.Fatalf("migrate old schema twice: %v", err)
-	}
-
-	for _, column := range []string{"absorption_enabled", "boll_pump_enabled"} {
-		var count int
-		if err := store.GetContext(ctx, &count, `SELECT COUNT(*) FROM pragma_table_info('tg_notify_prefs') WHERE name = ?`, column); err != nil {
-			t.Fatalf("query table info %s: %v", column, err)
-		}
-		if count != 1 {
-			t.Fatalf("%s column count = %d, want 1", column, count)
-		}
-	}
-}
-
-func TestMigrateCreatesBollPumpTables(t *testing.T) {
 	ctx := context.Background()
-	store, err := sqlite.Open(filepath.Join(t.TempDir(), "app.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	defer store.Close()
-
 	if err := Migrate(ctx, store); err != nil {
-		t.Fatalf("migrate sqlite: %v", err)
+		t.Fatalf("first migrate: %v", err)
 	}
 	if err := Migrate(ctx, store); err != nil {
-		t.Fatalf("migrate sqlite twice: %v", err)
+		t.Fatalf("second migrate (idempotent): %v", err)
 	}
 
-	for _, table := range []string{"boll_pump_states", "boll_pump_signals", "boll_pump_settings"} {
-		var count int
-		if err := store.GetContext(ctx, &count, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table); err != nil {
-			t.Fatalf("query table %s: %v", table, err)
-		}
-		if count != 1 {
-			t.Fatalf("table %s count = %d, want 1", table, count)
+	tables := []string{
+		"etf_flows",
+		"reserve_snapshots",
+		"reserve_asset_meta",
+		"reserve_sync_status",
+		"app_settings",
+		"option_positions",
+		"alert_logs",
+	}
+	for _, tbl := range tables {
+		var name string
+		err := store.GetContext(ctx, &name, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl)
+		if err != nil || name != tbl {
+			t.Fatalf("expected table %s to exist, got name=%q err=%v", tbl, name, err)
 		}
 	}
 }

@@ -1,0 +1,148 @@
+package service
+
+import (
+	"math"
+	"testing"
+)
+
+func TestBSPriceAndGreeks(t *testing.T) {
+	// Crypto r=0 Put-Call parity: C - P = S - K
+	call := BSPrice(52000, 50000, 30.0/365.0, 0.70, true)
+	put := BSPrice(52000, 50000, 30.0/365.0, 0.70, false)
+	if math.Abs((call.Price-put.Price)-2000) > 1e-6 {
+		t.Fatalf("r=0 put-call parity violated: C=%.4f P=%.4f", call.Price, put.Price)
+	}
+
+	// US equity r=0.043 Put-Call parity: C - P = S - K*exp(-rT)
+	T := 60.0 / 365.0
+	r := 0.043
+	cUS := BSPriceWithRate(500, 500, T, 0.25, r, true)
+	pUS := BSPriceWithRate(500, 500, T, 0.25, r, false)
+	expected := 500 - 500*math.Exp(-r*T)
+	if math.Abs((cUS.Price-pUS.Price)-expected) > 1e-6 {
+		t.Fatalf("r=%.3f put-call parity violated: got %.6f want %.6f", r, cUS.Price-pUS.Price, expected)
+	}
+}
+
+func TestParseOCCOptionEDTAndEST(t *testing.T) {
+	// December (EST = UTC-5) -> 16:00 ET = 21:00 UTC
+	expW, strike, isCall, ok := parseOCCOption("SPY261218P00700000", "SPY")
+	if !ok || isCall || strike != 700 || expW.Format("2006-01-02 15:04") != "2026-12-18 21:00" {
+		t.Fatalf("unexpected winter EST parse: exp=%v strike=%v isCall=%v ok=%v", expW, strike, isCall, ok)
+	}
+
+	// July (EDT = UTC-4) -> 16:00 ET = 20:00 UTC
+	expS, strikeS, isCallS, okS := parseOCCOption("SPY260717C00750000", "SPY")
+	if !okS || !isCallS || strikeS != 750 || expS.Format("2006-01-02 15:04") != "2026-07-17 20:00" {
+		t.Fatalf("unexpected summer EDT parse: exp=%v strike=%v isCall=%v ok=%v", expS, strikeS, isCallS, okS)
+	}
+
+	// Adjusted mini symbol must be rejected
+	if _, _, _, ok := parseOCCOption("B1SPY261204C00695000", "SPY"); ok {
+		t.Fatalf("expected adjusted B1SPY option to be rejected")
+	}
+}
+
+func TestParseDeribitInstrument(t *testing.T) {
+	exp, strike, isCall, ok := parseDeribitInstrument("BTC-18DEC26-52000-P")
+	if !ok || isCall || strike != 52000 || exp.Format("2006-01-02 15:04") != "2026-12-18 08:00" {
+		t.Fatalf("unexpected Deribit parse: exp=%v strike=%v isCall=%v ok=%v", exp, strike, isCall, ok)
+	}
+}
+
+func TestUnifiedGEXAndGammaFlipConsistency(t *testing.T) {
+	contracts := []gexContract{
+		{Strike: 450, IsCall: false, OI: 5000, IV: 0.25, TYears: 30.0 / 365.0, Multiplier: 100, RiskFreeRate: usRiskFreeRate, ForwardRatio: 1},
+		{Strike: 550, IsCall: true, OI: 5000, IV: 0.25, TYears: 30.0 / 365.0, Multiplier: 100, RiskFreeRate: usRiskFreeRate, ForwardRatio: 1},
+	}
+	spot := 500.0
+	flip := findGammaFlip(contracts, spot)
+	if flip == nil {
+		t.Fatalf("expected gamma flip to be found")
+	}
+	// GEX at flip must be ~0, and sign above/below flip must match
+	gAbove := computeTotalNetGEXAtSpot(contracts, *flip+5)
+	gBelow := computeTotalNetGEXAtSpot(contracts, *flip-5)
+	if !(gAbove > 0 && gBelow < 0) {
+		t.Fatalf("expected positive GEX above flip and negative below flip: above=%.2f below=%.2f flip=%.2f", gAbove, gBelow, *flip)
+	}
+}
+
+func TestComputePortfolioPayoffExactButterflyAndSpread(t *testing.T) {
+	// 1. Tight Long Call Butterfly: +1 95C @6, -2 100C @3, +1 105C @1 (multiplier=1)
+	// Net debit = 6 - 6 + 1 = $1. Exact MaxProfit at K=100 is (5 - 1) = $4; exact MaxLoss = -$1; breakevens = [96, 104].
+	bfLegs := []OptionLegEval{
+		{OptionLegInput: OptionLegInput{Expiry: "2026-12-18", Strike: 95, Type: "C", Side: "buy", Quantity: 1, EntryPrice: 6}, Multiplier: 1, DTE: 14, IV: 30},
+		{OptionLegInput: OptionLegInput{Expiry: "2026-12-18", Strike: 100, Type: "C", Side: "sell", Quantity: 2, EntryPrice: 3}, Multiplier: 1, DTE: 14, IV: 30},
+		{OptionLegInput: OptionLegInput{Expiry: "2026-12-18", Strike: 105, Type: "C", Side: "buy", Quantity: 1, EntryPrice: 1}, Multiplier: 1, DTE: 14, IV: 30},
+	}
+	bf := computePortfolioPayoff(bfLegs, 100, -1.0, 0.5, 0)
+	if bf.MaxProfitUSD == nil || math.Abs(*bf.MaxProfitUSD-4.0) > 1e-6 {
+		t.Fatalf("butterfly exact MaxProfit expected 4.0, got %v", bf.MaxProfitUSD)
+	}
+	if bf.MaxLossUSD == nil || math.Abs(*bf.MaxLossUSD-(-1.0)) > 1e-6 {
+		t.Fatalf("butterfly exact MaxLoss expected -1.0, got %v", bf.MaxLossUSD)
+	}
+	if len(bf.Breakevens) != 2 || math.Abs(bf.Breakevens[0]-96) > 1e-4 || math.Abs(bf.Breakevens[1]-104) > 1e-4 {
+		t.Fatalf("butterfly exact breakevens expected [96 104], got %v", bf.Breakevens)
+	}
+
+	// 2. Uncapped Long Call: +1 100C @5 -> MaxProfit nil, MaxLoss -5, BE [105]
+	lcLegs := []OptionLegEval{
+		{OptionLegInput: OptionLegInput{Expiry: "2026-12-18", Strike: 100, Type: "C", Side: "buy", Quantity: 1, EntryPrice: 5}, Multiplier: 1, DTE: 14, IV: 30},
+	}
+	lc := computePortfolioPayoff(lcLegs, 100, -5.0, 0, 0)
+	if lc.MaxProfitUSD != nil {
+		t.Fatalf("long call MaxProfit should be nil (uncapped), got %v", *lc.MaxProfitUSD)
+	}
+	if lc.MaxLossUSD == nil || math.Abs(*lc.MaxLossUSD-(-5.0)) > 1e-6 {
+		t.Fatalf("long call MaxLoss expected -5, got %v", lc.MaxLossUSD)
+	}
+	if len(lc.Breakevens) != 1 || math.Abs(lc.Breakevens[0]-105) > 1e-4 {
+		t.Fatalf("long call BE expected [105], got %v", lc.Breakevens)
+	}
+}
+
+func TestComputePortfolioPayoffCrossExpiry(t *testing.T) {
+	// Calendar Call Spread: sell near 7D 100C @2, buy far 37D 100C @5 (net debit $3)
+	// At S=100 on near expiry (T_min=7D), near leg settles to 0 while far leg still has 30D BS time value > 3!
+	calLegs := []OptionLegEval{
+		{OptionLegInput: OptionLegInput{Expiry: "2026-12-12", Strike: 100, Type: "C", Side: "sell", Quantity: 1, EntryPrice: 2}, Multiplier: 1, DTE: 7, IV: 50},
+		{OptionLegInput: OptionLegInput{Expiry: "2027-01-11", Strike: 100, Type: "C", Side: "buy", Quantity: 1, EntryPrice: 5}, Multiplier: 1, DTE: 37, IV: 50},
+	}
+	cal := computePortfolioPayoff(calLegs, 100, -3.0, 0, 0)
+	if !cal.IsCrossExpiry {
+		t.Fatalf("expected IsCrossExpiry=true")
+	}
+	if cal.MaxProfitUSD == nil || *cal.MaxProfitUSD <= 0 {
+		t.Fatalf("expected positive MaxProfit at near expiry due to far leg time value, got %v", cal.MaxProfitUSD)
+	}
+}
+
+func TestEvaluate4HSqueezeReleaseDisarms(t *testing.T) {
+	// Build synthetic candles:
+	// 0..24: wide range (high ATR)
+	// 25..34: ultra-tight range (triggers squeeze >= 5 bars -> armedSqueeze=true)
+	// 35..40: moderate gradual drift expanding BB out of KC WITHOUT closing outside BB (release fizzles -> must disarm!)
+	// 41..42: sudden spike up -> must NOT fire as squeeze breakout because release fizzled > 2 bars ago
+	var candles []squeezeCandle
+	for i := 0; i < 25; i++ {
+		c := 100.0 + float64(i%2)*4.0
+		candles = append(candles, squeezeCandle{closeTime: int64(i), high: c + 5, low: c - 5, close: c})
+	}
+	for i := 25; i < 35; i++ {
+		c := 102.0 + float64(i%2)*0.1
+		candles = append(candles, squeezeCandle{closeTime: int64(i), high: c + 0.2, low: c - 0.2, close: c})
+	}
+	// Expand range gently so BB widens beyond KC but stays inside BB
+	for i := 35; i < 42; i++ {
+		c := 102.0 + float64((i-35)%2)*1.5
+		candles = append(candles, squeezeCandle{closeTime: int64(i), high: c + 0.3, low: c - 0.3, close: c})
+	}
+	// Add forming candle
+	candles = append(candles, squeezeCandle{closeTime: 42, high: 112, low: 102, close: 110})
+	st := evaluate4HSqueeze("TESTUSDT", candles)
+	if st.Fire != "none" {
+		t.Fatalf("expected fizzled release not to produce stale fire, got fire=%s", st.Fire)
+	}
+}

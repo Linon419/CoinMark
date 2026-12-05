@@ -31,14 +31,6 @@ jobs:
             context: ./apps/web
             dockerfile: ./apps/web/Dockerfile
             image: coinmark-web
-          - service: ingest
-            context: ./apps/ingest-go
-            dockerfile: ./apps/ingest-go/Dockerfile
-            image: coinmark-ingest
-          - service: collector
-            context: ./apps/collector-go
-            dockerfile: ./apps/collector-go/Dockerfile
-            image: coinmark-collector
 
     steps:
       - name: Checkout
