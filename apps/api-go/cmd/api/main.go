@@ -62,7 +62,7 @@ func main() {
 	reserves.SetOnAnomaly(alerts.NotifyReserveAnomaly)
 	reserves.Start(ctx)
 
-	// 2. US Spot Crypto ETF Daily Flows (SoSoValue)
+	// 2. US Spot Crypto ETF Daily Flows (SoSoValue if configured, otherwise zero-key Farside Investors fallback)
 	etfStopCh := make(chan struct{})
 	if cfg.SoSoValueAPIKey != "" || cfg.FlareSolverrURL != "" {
 		var apiAssets, pageAssets []string
@@ -81,6 +81,8 @@ func main() {
 			}
 		}
 		go service.RunEtfFlowSync(ctx, sqliteStore, cfg.SoSoValueAPIKey, apiAssets, cfg.FlareSolverrURL, pageAssets, etfStopCh)
+	} else {
+		go service.RunFarsideEtfFlowSync(ctx, sqliteStore, etfStopCh)
 	}
 
 	// 3. Crypto Options Radar (Deribit + Binance 4H Squeeze V79)

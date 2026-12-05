@@ -106,3 +106,25 @@ func TestParseFlareSolverr(t *testing.T) {
 		t.Fatal("目标页面非 200 应返回错误")
 	}
 }
+
+func TestParseFarsideHTML(t *testing.T) {
+	sample := `<table class="etf">
+	<tr><th>Date</th><th>IBIT</th><th>Total</th></tr>
+	<tr><td>03 Dec 2026</td><td>(420.4)</td><td>(715.6)</td></tr>
+	<tr><td>04 Dec 2026</td><td>(528.4)</td><td>(535.7)</td></tr>
+	<tr><td>Total</td><td>59,948</td><td>49,469</td></tr>
+	</table>`
+	rows, err := parseFarsideHTML(sample, "BTC")
+	if err != nil {
+		t.Fatalf("parseFarsideHTML: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(rows))
+	}
+	if rows[0].Date != "2026-12-03" || rows[0].NetInflow != -715600000 {
+		t.Fatalf("unexpected row 0: %+v", rows[0])
+	}
+	if rows[1].Date != "2026-12-04" || rows[1].NetInflow != -535700000 || rows[1].CumNetInflow != 49469000000 {
+		t.Fatalf("unexpected row 1: %+v", rows[1])
+	}
+}

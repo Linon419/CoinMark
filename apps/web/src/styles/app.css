@@ -290,6 +290,10 @@ body {
   background: rgba(148, 163, 184, 0.05);
 }
 
+.cm-row--selected td {
+  background: rgba(96, 165, 250, 0.14) !important;
+}
+
 @media (max-width: 1024px) {
   .cm-kpiGrid4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));

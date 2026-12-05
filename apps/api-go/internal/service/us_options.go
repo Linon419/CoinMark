@@ -585,12 +585,8 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 	}
 
 	// Strike GEX around spot (+/- 20%) & Put/Call Walls over [0.6*spot, 1.4*spot]
-	var putWall, callWall, maxPutMag, maxCallMag float64
-	strikeList := make([]StrikeGEX, 0, len(strikeMap))
+	var putWall, callWall, maxPutMag, maxCallMag, maxAbsGEX float64
 	for _, st := range strikeMap {
-		if st.Strike >= spot*0.80 && st.Strike <= spot*1.20 {
-			strikeList = append(strikeList, *st)
-		}
 		if st.Strike >= spot*0.60 && st.Strike <= spot*1.40 {
 			if math.Abs(st.PutGEX) > maxPutMag {
 				maxPutMag = math.Abs(st.PutGEX)
@@ -599,6 +595,20 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 			if st.CallGEX > maxCallMag {
 				maxCallMag = st.CallGEX
 				callWall = st.Strike
+			}
+			if a := math.Abs(st.NetGEX); a > maxAbsGEX {
+				maxAbsGEX = a
+			}
+		}
+	}
+	hiUS := math.Max(spot*1.20, callWall*1.02)
+	loUS := math.Min(spot*0.80, putWall*0.98)
+	minSigUS := maxAbsGEX * 0.02
+	strikeList := make([]StrikeGEX, 0, len(strikeMap))
+	for _, st := range strikeMap {
+		if st.Strike >= loUS && st.Strike <= hiUS {
+			if math.Abs(st.NetGEX) >= minSigUS || st.Strike == putWall || st.Strike == callWall {
+				strikeList = append(strikeList, *st)
 			}
 		}
 	}

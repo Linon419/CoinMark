@@ -1,14 +1,18 @@
 package service
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -294,6 +298,163 @@ func RunEtfFlowSync(ctx context.Context, store *sqlite.Store, apiKey string, api
 			ok++
 		}
 		log.Printf("etf flows: synced %d/%d assets", ok, len(jobs))
+		select {
+		case <-stopCh:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+var (
+	farsideTableRe = regexp.MustCompile(`(?is)<table[^>]*class="[^"]*etf[^"]*"[^>]*>(.*?)</table>`)
+	farsideRowRe   = regexp.MustCompile(`(?is)<tr[^>]*>(.*?)</tr>`)
+	farsideCellRe  = regexp.MustCompile(`(?is)<t[hd][^>]*>(.*?)</t[hd]>`)
+	htmlTagRe      = regexp.MustCompile(`<[^>]+>`)
+)
+
+func parseFarsideNumberMillions(raw string) (float64, bool) {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "&nbsp;", ""))
+	s = strings.ReplaceAll(s, ",", "")
+	if s == "" || s == "-" || s == "—" {
+		return 0, false
+	}
+	neg := false
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		neg = true
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	if neg {
+		v = -v
+	}
+	return math.Round(v*1e6*100) / 100, true
+}
+
+// parseFarsideHTML parses Farside Investors' public US Spot ETF flow table (values in $M).
+func parseFarsideHTML(html, asset string) ([]EtfFlowRow, error) {
+	m := farsideTableRe.FindStringSubmatch(html)
+	if len(m) < 2 {
+		return nil, fmt.Errorf("farside %s: etf table not found", asset)
+	}
+	trMatches := farsideRowRe.FindAllStringSubmatch(m[1], -1)
+	var rows []EtfFlowRow
+	var cumTotal float64
+
+	for _, tr := range trMatches {
+		cellMatches := farsideCellRe.FindAllStringSubmatch(tr[1], -1)
+		if len(cellMatches) < 2 {
+			continue
+		}
+		clean := func(raw string) string {
+			t := htmlTagRe.ReplaceAllString(raw, "")
+			t = strings.ReplaceAll(t, "&nbsp;", " ")
+			return strings.TrimSpace(t)
+		}
+		first := clean(cellMatches[0][1])
+		last := clean(cellMatches[len(cellMatches)-1][1])
+
+		if strings.EqualFold(first, "Total") {
+			if v, ok := parseFarsideNumberMillions(last); ok {
+				cumTotal = v
+			}
+			continue
+		}
+		dt, err := time.Parse("02 Jan 2006", first)
+		if err != nil {
+			continue
+		}
+		val, ok := parseFarsideNumberMillions(last)
+		if !ok {
+			continue
+		}
+		rows = append(rows, EtfFlowRow{
+			Asset:     asset,
+			Date:      dt.Format("2006-01-02"),
+			NetInflow: val,
+		})
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("farside %s: no dated flow rows parsed", asset)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Date < rows[j].Date })
+	if cumTotal != 0 {
+		rows[len(rows)-1].CumNetInflow = cumTotal
+	}
+	return rows, nil
+}
+
+func fetchFarsideFlows(ctx context.Context, client *http.Client, asset string) ([]EtfFlowRow, error) {
+	slug := strings.ToLower(strings.TrimSpace(asset))
+	u := fmt.Sprintf("https://farside.co.uk/%s/", slug)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*")
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		reader = gz
+	}
+	raw, err := io.ReadAll(io.LimitReader(reader, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("farside %s: http %d", asset, resp.StatusCode)
+	}
+	return parseFarsideHTML(string(raw), strings.ToUpper(asset))
+}
+
+// RunFarsideEtfFlowSync syncs US Spot BTC/ETH/SOL ETF daily flows from Farside Investors (zero API key required).
+func RunFarsideEtfFlowSync(ctx context.Context, store *sqlite.Store, stopCh <-chan struct{}) {
+	client := newHTTPClient(20 * time.Second)
+	assets := []string{"BTC", "ETH", "SOL"}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+
+	for {
+		ok := 0
+		for i, asset := range assets {
+			if i > 0 {
+				select {
+				case <-stopCh:
+					return
+				case <-ctx.Done():
+					return
+				case <-time.After(1500 * time.Millisecond):
+				}
+			}
+			rows, err := fetchFarsideFlows(ctx, client, asset)
+			if err == nil {
+				err = UpsertEtfFlows(ctx, store, rows)
+			}
+			if err != nil {
+				log.Printf("etf flows (farside): %v", err)
+				continue
+			}
+			ok++
+		}
+		log.Printf("etf flows (farside): synced %d/%d assets", ok, len(assets))
 		select {
 		case <-stopCh:
 			return

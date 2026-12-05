@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Radio, Space, Spin, Table, Tag, Typography } from "@arco-design/web-react";
 import type * as echarts from "echarts";
 import EChart from "../components/EChart";
-import { API_BASE, fetchJson, fmtNum, fmtPrice, fmtUsdCompact, isAbortError } from "../utils/http";
+import { API_BASE, fetchJson, fmtNum, fmtPrice, fmtUsdCompact, fmtUsdUnsigned, isAbortError } from "../utils/http";
 
 const { Title, Text } = Typography;
 
@@ -122,6 +122,64 @@ export default function CryptoOptionsPage() {
 
   const gexChartOption = useMemo<echarts.EChartsOption>(() => {
     const items = data?.strike_gex || [];
+    const spot = data?.spot_price || 0;
+    const labels = items.map((i) => `$${(i.strike / 1000).toFixed(i.strike % 1000 === 0 ? 0 : 1)}k`);
+
+    const nearestIdx = (target: number) => {
+      if (!target || items.length === 0) return -1;
+      let best = -1;
+      let bestD = Infinity;
+      for (let i = 0; i < items.length; i++) {
+        const d = Math.abs(items[i].strike - target);
+        if (d < bestD) {
+          bestD = d;
+          best = i;
+        }
+      }
+      return best;
+    };
+
+    const markLines: any[] = [];
+    const spotIdx = nearestIdx(spot);
+    if (spotIdx >= 0) {
+      markLines.push({
+        yAxis: labels[spotIdx],
+        lineStyle: { color: "#fbbf24", type: "dashed", width: 1.8 },
+        label: {
+          formatter: `现价 $${(spot / 1000).toFixed(1)}k`,
+          color: "#fbbf24",
+          backgroundColor: "rgba(10, 18, 30, 0.92)",
+          borderColor: "rgba(251, 191, 36, 0.45)",
+          borderWidth: 1,
+          borderRadius: 4,
+          padding: [2, 6],
+          position: "insideStartTop",
+        },
+      });
+    }
+    if (data?.gamma_flip && items.length > 0 && data.gamma_flip >= items[0].strike && data.gamma_flip <= items[items.length - 1].strike) {
+      const flipIdx = nearestIdx(data.gamma_flip);
+      if (flipIdx >= 0 && flipIdx !== spotIdx) {
+        markLines.push({
+          yAxis: labels[flipIdx],
+          lineStyle: { color: "#a78bfa", type: "dotted", width: 1.6 },
+          label: {
+            formatter: `Flip $${(data.gamma_flip / 1000).toFixed(1)}k`,
+            color: "#c4b5fd",
+            backgroundColor: "rgba(10, 18, 30, 0.92)",
+            borderColor: "rgba(167, 139, 250, 0.45)",
+            borderWidth: 1,
+            borderRadius: 4,
+            padding: [2, 6],
+            position: "insideStartTop",
+          },
+        });
+      }
+    }
+
+    const sortedAbs = [...items].map((it, idx) => ({ idx, mag: Math.abs(it.net_gex) })).sort((a, b) => b.mag - a.mag);
+    const topSet = new Set(sortedAbs.slice(0, 4).map((x) => x.idx));
+
     return {
       backgroundColor: "transparent",
       tooltip: {
@@ -134,26 +192,41 @@ export default function CryptoOptionsPage() {
           return `行权价 $${row.strike.toLocaleString()}<br/>Net GEX: <b>${fmtUsdCompact(row.net_gex)}</b><br/>Call GEX: ${fmtUsdCompact(row.call_gex)} (OI ${fmtNum(row.call_oi, 0)})<br/>Put GEX: ${fmtUsdCompact(row.put_gex)} (OI ${fmtNum(row.put_oi, 0)})`;
         },
       },
-      grid: { left: 56, right: 18, top: 24, bottom: 32 },
+      grid: { left: 60, right: 36, top: 20, bottom: 28 },
       xAxis: {
-        type: "category",
-        data: items.map((i) => `$${(i.strike / 1000).toFixed(i.strike % 1000 === 0 ? 0 : 1)}k`),
-        axisLabel: { color: "#9aa6b2", fontSize: 11 },
+        type: "value",
+        splitNumber: 4,
+        min: (v: { min: number }) => (v.min < 0 ? v.min * 1.24 : 0),
+        max: (v: { max: number }) => (v.max > 0 ? v.max * 1.24 : 0),
+        axisLabel: { color: "#9aa6b2", fontSize: 10, formatter: (v: number) => fmtUsdCompact(v) },
+        splitLine: { lineStyle: { color: "rgba(148,163,184,0.12)" } },
       },
       yAxis: {
-        type: "value",
-        axisLabel: { color: "#9aa6b2", fontSize: 11, formatter: (v: number) => fmtUsdCompact(v) },
-        splitLine: { lineStyle: { color: "rgba(148,163,184,0.12)" } },
+        type: "category",
+        data: labels,
+        axisLabel: { color: "#cbd5e1", fontSize: 11, interval: 0 },
+        axisTick: { alignWithLabel: true },
       },
       series: [
         {
           type: "bar",
-          data: items.map((i) => ({
+          barMaxWidth: 14,
+          markLine: { symbol: "none", silent: true, data: markLines },
+          data: items.map((i, idx) => ({
             value: i.net_gex,
             itemStyle: {
               color: i.net_gex >= 0 ? "#34d399" : "#fb7185",
-              borderRadius: i.net_gex >= 0 ? [3, 3, 0, 0] : [0, 0, 3, 3],
+              borderRadius: i.net_gex >= 0 ? [0, 4, 4, 0] : [4, 0, 0, 4],
             },
+            label: topSet.has(idx)
+              ? {
+                  show: true,
+                  position: i.net_gex >= 0 ? "right" : "left",
+                  formatter: fmtUsdCompact(i.net_gex),
+                  color: "#e2e8f0",
+                  fontSize: 10,
+                }
+              : { show: false },
           })),
         },
       ],
@@ -202,9 +275,10 @@ export default function CryptoOptionsPage() {
           type: "bar",
           yAxisIndex: 1,
           barMaxWidth: 16,
+          itemStyle: { color: "rgba(251,113,133,0.55)" },
           data: items.map((i) => ({
             value: i.skew_25,
-            itemStyle: { color: i.skew_25 >= 0 ? "rgba(251,113,133,0.45)" : "rgba(52,211,153,0.45)" },
+            itemStyle: { color: i.skew_25 >= 0 ? "rgba(251,113,133,0.5)" : "rgba(52,211,153,0.5)" },
           })),
         },
       ],
@@ -247,38 +321,52 @@ export default function CryptoOptionsPage() {
   const tradeCols = [
     {
       title: "时间",
-      width: 90,
-      render: (_: any, r: BlockTrade) =>
-        new Date(r.timestamp_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      width: 58,
+      render: (_: any, r: BlockTrade) => (
+        <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+          {new Date(r.timestamp_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}
+        </span>
+      ),
     },
     {
       title: "合约",
       render: (_: any, r: BlockTrade) => (
-        <Space size={4}>
-          <span className="cm-number--mono" style={{ fontWeight: 600 }}>{r.instrument}</span>
+        <Space size={4} style={{ whiteSpace: "nowrap" }}>
+          <span className="cm-number--mono" style={{ fontWeight: 600, fontSize: 12 }}>{r.instrument}</span>
           {r.is_block && <Tag size="small" color="purple">大宗</Tag>}
         </Space>
       ),
     },
     {
       title: "方向",
-      width: 95,
+      width: 72,
       render: (_: any, r: BlockTrade) => (
         <Tag size="small" color={r.direction === "buy" ? (r.type === "C" ? "green" : "red") : "gray"}>
-          {r.direction === "buy" ? "主动买" : "主动卖"} {r.type === "C" ? "Call" : "Put"}
+          {r.direction === "buy" ? "买" : "卖"} {r.type === "C" ? "Call" : "Put"}
         </Tag>
       ),
     },
-    { title: "张数", width: 80, render: (_: any, r: BlockTrade) => fmtNum(r.amount, 1) },
-    { title: "IV", width: 70, render: (_: any, r: BlockTrade) => `${fmtNum(r.iv, 1)}%` },
     {
       title: "权利金",
-      width: 100,
+      width: 82,
       render: (_: any, r: BlockTrade) => (
-        <span style={{ fontWeight: 600, color: r.premium_usd >= 100000 ? "var(--cm-warning)" : undefined }}>
-          ${Math.round(r.premium_usd || 0).toLocaleString()}
+        <span
+          className="cm-number--mono"
+          style={{ fontWeight: 700, whiteSpace: "nowrap", color: r.premium_usd >= 100000 ? "var(--cm-warning)" : "var(--cm-primary)" }}
+        >
+          {fmtUsdUnsigned(r.premium_usd)}
         </span>
       ),
+    },
+    {
+      title: "张数",
+      width: 58,
+      render: (_: any, r: BlockTrade) => <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>{fmtNum(r.amount, 1)}</span>,
+    },
+    {
+      title: "IV",
+      width: 62,
+      render: (_: any, r: BlockTrade) => <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>{fmtNum(r.iv, 0)}%</span>,
     },
   ];
 
@@ -420,16 +508,16 @@ export default function CryptoOptionsPage() {
             <div className="cm-grid2">
               <div className="cm-card" style={{ padding: 14 }}>
                 <Title heading={6} style={{ margin: "0 0 8px" }}>
-                  行权价 Net GEX 分布（绿=正Gamma护盘 / 红=负Gamma加速）
+                  Gamma Profile（Y 轴=行权价 · 右绿=正Gamma护盘 / 左红=负Gamma加速）
                 </Title>
-                <EChart option={gexChartOption} height={270} />
+                <EChart option={gexChartOption} height={380} />
               </div>
 
               <div className="cm-card" style={{ padding: 14 }}>
                 <Title heading={6} style={{ margin: "0 0 8px" }}>
                   IV 期限结构 & 25D Skew 曲线
                 </Title>
-                <EChart option={termChartOption} height={270} />
+                <EChart option={termChartOption} height={380} />
               </div>
             </div>
 

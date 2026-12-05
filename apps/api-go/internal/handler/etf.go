@@ -21,6 +21,10 @@ func handleEtfFlows(d *Deps) gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"items": items, "days": days, "source": "sosovalue"})
+		src := "farside"
+		if d.Cfg != nil && (d.Cfg.SoSoValueAPIKey != "" || d.Cfg.FlareSolverrURL != "") {
+			src = "sosovalue"
+		}
+		c.JSON(http.StatusOK, gin.H{"items": items, "days": days, "source": src})
 	}
 }

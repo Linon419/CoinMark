@@ -414,14 +414,10 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 		}
 	}
 
-	// Put Wall & Call Wall over wide [0.5*spot, 1.5*spot] range so deep moves don't return 0
-	var putWall, callWall float64
-	var maxPutWallMag, maxCallWallMag float64
-	strikeList := make([]StrikeGEX, 0, len(strikeMap))
+	// Put Wall & Call Wall over wide [0.5*spot, 1.5*spot] range; also track nearest OTM Put Wall below spot
+	var putWall, callWall, maxPutWallMag, maxCallWallMag float64
+	var maxAbsGEX float64
 	for _, st := range strikeMap {
-		if st.Strike >= spot*0.65 && st.Strike <= spot*1.35 {
-			strikeList = append(strikeList, *st)
-		}
 		if st.Strike >= spot*0.50 && st.Strike <= spot*1.50 {
 			if math.Abs(st.PutGEX) > maxPutWallMag {
 				maxPutWallMag = math.Abs(st.PutGEX)
@@ -430,6 +426,20 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 			if st.CallGEX > maxCallWallMag {
 				maxCallWallMag = st.CallGEX
 				callWall = st.Strike
+			}
+			if a := math.Abs(st.NetGEX); a > maxAbsGEX {
+				maxAbsGEX = a
+			}
+		}
+	}
+	hiBound := math.Max(spot*1.35, callWall*1.02)
+	loBound := math.Min(spot*0.65, putWall*0.98)
+	minSigGEX := maxAbsGEX * 0.015 // filter tiny $500-step noise strikes so major walls stand out cleanly
+	strikeList := make([]StrikeGEX, 0, len(strikeMap))
+	for _, st := range strikeMap {
+		if st.Strike >= loBound && st.Strike <= hiBound {
+			if math.Abs(st.NetGEX) >= minSigGEX || (st.CallOI+st.PutOI) >= 500 || st.Strike == putWall || st.Strike == callWall {
+				strikeList = append(strikeList, *st)
 			}
 		}
 	}

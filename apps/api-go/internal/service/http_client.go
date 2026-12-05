@@ -14,7 +14,7 @@ import (
 
 const (
 	defaultUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-	maxHTTPResponseLen = 32 << 20 // 32 MiB safety cap
+	maxHTTPResponseLen = 256 << 20 // 256 MiB safety cap (DeFiLlama binance-cex decompressed JSON is ~50 MiB)
 )
 
 func newHTTPClient(timeout time.Duration) *http.Client {
@@ -67,11 +67,8 @@ func fetchJSON(ctx context.Context, client *http.Client, method, url string, bod
 		reader = gz
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(reader, maxHTTPResponseLen))
-	if err != nil {
-		return err
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(reader, 4096))
 		preview := string(raw)
 		if len(preview) > 200 {
 			preview = preview[:200]
@@ -81,7 +78,7 @@ func fetchJSON(ctx context.Context, client *http.Client, method, url string, bod
 	if out == nil {
 		return nil
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(reader, maxHTTPResponseLen)).Decode(out); err != nil {
 		return fmt.Errorf("json decode %s: %w", url, err)
 	}
 	return nil

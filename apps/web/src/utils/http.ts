@@ -56,3 +56,11 @@ export function fmtUsdCompact(v: number | null | undefined): string {
   if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
   return `${sign}$${abs.toFixed(0)}`;
 }
+
+export function fmtUsdUnsigned(v: number | null | undefined): string {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "—";
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${v.toFixed(0)}`;
+}

@@ -100,6 +100,7 @@ function fmtUsdShort(usd: number) {
 }
 
 function Sparkline({ card }: { card: ReserveCard }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const series = card.series || [];
   if (series.length < 2) {
     return <div style={{ height: 74, display: "flex", alignItems: "center", justifyContent: "center" }} className="cm-muted">同步历史数据中...</div>;
@@ -135,18 +136,74 @@ function Sparkline({ card }: { card: ReserveCard }) {
   const safeId = card.id.replace(/[^a-zA-Z0-9_-]/g, "_");
   const gradId = `rg-${safeId}`;
 
+  const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * W;
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.abs(pts[i][0] - relX);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    setHoverIdx(best);
+  };
+
+  const hp = hoverIdx != null && series[hoverIdx] ? series[hoverIdx] : null;
+  const hpt = hoverIdx != null && pts[hoverIdx] ? pts[hoverIdx] : null;
+  const fmtHoverTime = (ts: number) => {
+    const d = new Date(ts * 1000);
+    return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" style={{ width: "100%", height: 74, display: "block" }}>
-      <defs>
-        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity="0.28" />
-          <stop offset="100%" stopColor={color} stopOpacity="0.01" />
-        </linearGradient>
-      </defs>
-      <path d={areaD} fill={`url(#${gradId})`} />
-      <path d={lineD} fill="none" stroke={color} strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx={last[0]} cy={last[1]} r="3.5" fill={color} />
-    </svg>
+    <div style={{ position: "relative" }}>
+      {hp && (
+        <div
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 4,
+            fontSize: 11,
+            padding: "1px 6px",
+            borderRadius: 4,
+            background: "rgba(8, 16, 28, 0.88)",
+            border: "1px solid var(--cm-border)",
+            pointerEvents: "none",
+            zIndex: 2,
+          }}
+        >
+          <span className="cm-muted">{fmtHoverTime(hp.ts)}</span>{" "}
+          <b>{fmtReserve(hp.balance, card)}</b>
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="none"
+        style={{ width: "100%", height: 74, display: "block", cursor: "crosshair" }}
+        onMouseMove={onMove}
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={color} stopOpacity="0.28" />
+            <stop offset="100%" stopColor={color} stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+        <path d={areaD} fill={`url(#${gradId})`} />
+        <path d={lineD} fill="none" stroke={color} strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+        {hpt ? (
+          <>
+            <line x1={hpt[0]} y1={0} x2={hpt[0]} y2={H} stroke="rgba(148,163,184,0.45)" strokeDasharray="3 3" strokeWidth="1" />
+            <circle cx={hpt[0]} cy={hpt[1]} r="4" fill={color} stroke="#0b1220" strokeWidth="1.5" />
+          </>
+        ) : (
+          <circle cx={last[0]} cy={last[1]} r="3.5" fill={color} />
+        )}
+      </svg>
+    </div>
   );
 }
 

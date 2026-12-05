@@ -285,6 +285,40 @@ export default function PositionsPage() {
     }
   };
 
+  const openPresetDemo = (mkt: "crypto" | "us") => {
+    setEditingId(null);
+    setMarket(mkt);
+    setAlertEnabled(false);
+    setAlertTP(undefined);
+    setAlertSL(undefined);
+    setSimResult(null);
+    setContracts([]);
+    setChainSpot(0);
+    if (mkt === "crypto") {
+      setUnderlying("BTC");
+      setStrategy("bear_put");
+      setName("BTC 12/18 52k/48k Bear Put 示例");
+      setNotes("示例价差：可直接点击「实时试算预览」查看币安实盘净值、内在/时间价值拆解与盈亏曲线");
+      setLegs([
+        { expiry: "2026-12-18", strike: 52000, type: "P", side: "buy", quantity: 0.01, entry_price: 3085 },
+        { expiry: "2026-12-18", strike: 48000, type: "P", side: "sell", quantity: 0.01, entry_price: 1770 },
+      ]);
+      setDrawerOpen(true);
+      loadLiveChain("crypto", "BTC");
+    } else {
+      setUnderlying("SPY");
+      setStrategy("bear_put");
+      setName("SPY 12/18 730/710 Bear Put 示例");
+      setNotes("美股示例价差：可从上方合约链一键换腿，点「实时试算预览」查看 CBOE 估值");
+      setLegs([
+        { expiry: "2026-12-18", strike: 730, type: "P", side: "buy", quantity: 1, entry_price: 14.5 },
+        { expiry: "2026-12-18", strike: 710, type: "P", side: "sell", quantity: 1, entry_price: 7.2 },
+      ]);
+      setDrawerOpen(true);
+      loadLiveChain("us", "SPY");
+    }
+  };
+
   const openNew = () => {
     setEditingId(null);
     setName("");
@@ -555,7 +589,11 @@ export default function PositionsPage() {
           <Text className="cm-muted" style={{ display: "block", marginBottom: 16 }}>
             录入你的垂直价差（如 BTC 52k/48k Bear Put Spread）、裸买、螃蟹或美股多腿组合，系统会自动拉取实时标记价和希腊字母
           </Text>
-          <Button type="primary" onClick={openNew}>创建第一个组合 / 策略试算</Button>
+          <Space wrap>
+            <Button type="primary" onClick={openNew}>+ 创建新组合</Button>
+            <Button type="outline" onClick={() => openPresetDemo("crypto")}>一键试算 BTC Bear Put 示例</Button>
+            <Button type="outline" onClick={() => openPresetDemo("us")}>一键试算 SPY Put 价差示例</Button>
+          </Space>
         </div>
       ) : (
         items.map((pos) => (

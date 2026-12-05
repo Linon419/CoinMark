@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Message, Modal, Radio, Space, Spin, Table, Tag, Typography } from "@arco-design/web-react";
+import { Button, Input, Message, Modal, Radio, Space, Spin, Switch, Table, Tag, Typography } from "@arco-design/web-react";
 import type * as echarts from "echarts";
 import EChart from "../components/EChart";
-import { API_BASE, fetchJson, fmtNum, fmtPrice, fmtUsdCompact, isAbortError } from "../utils/http";
+import { API_BASE, fetchJson, fmtNum, fmtPrice, fmtUsdCompact, fmtUsdUnsigned, isAbortError } from "../utils/http";
 
 const { Title, Text } = Typography;
 
@@ -74,6 +74,7 @@ export default function USOptionsPage() {
   const [savingWatchlist, setSavingWatchlist] = useState(false);
   const [watchlistText, setWatchlistText] = useState("");
   const [quickAdd, setQuickAdd] = useState("");
+  const [hideDeepITM, setHideDeepITM] = useState(true);
 
   const detailAbortRef = useRef<AbortController | null>(null);
   const timersRef = useRef<number[]>([]);
@@ -191,7 +192,95 @@ export default function USOptionsPage() {
   }, [scan, filter]);
 
   const gexOption = useMemo<echarts.EChartsOption>(() => {
-    const items = detail?.strike_gex || [];
+    const raw = detail?.strike_gex || [];
+    const spot = detail?.spot_price || 0;
+    // Keep top 26 significant strikes (always preserving Put Wall, Call Wall, and closest strike to spot)
+    let items = raw;
+    if (raw.length > 26) {
+      const keep = new Set<number>();
+      if (detail?.put_wall) keep.add(detail.put_wall);
+      if (detail?.call_wall) keep.add(detail.call_wall);
+      // Closest strike to spot & gamma flip
+      const addClosest = (target: number | null | undefined) => {
+        if (!target) return;
+        let bestS = raw[0].strike;
+        let bestD = Infinity;
+        for (const r of raw) {
+          const d = Math.abs(r.strike - target);
+          if (d < bestD) {
+            bestD = d;
+            bestS = r.strike;
+          }
+        }
+        keep.add(bestS);
+      };
+      addClosest(spot);
+      addClosest(detail?.gamma_flip);
+      const byMag = [...raw].sort((a, b) => Math.abs(b.net_gex) - Math.abs(a.net_gex));
+      for (const r of byMag) {
+        if (keep.size >= 26) break;
+        keep.add(r.strike);
+      }
+      items = raw.filter((r) => keep.has(r.strike));
+    }
+
+    const labels = items.map((i) => `$${i.strike}`);
+
+    const nearestIdx = (target: number) => {
+      if (!target || items.length === 0) return -1;
+      let best = -1;
+      let bestD = Infinity;
+      for (let i = 0; i < items.length; i++) {
+        const d = Math.abs(items[i].strike - target);
+        if (d < bestD) {
+          bestD = d;
+          best = i;
+        }
+      }
+      return best;
+    };
+
+    const markLines: any[] = [];
+    const spotIdx = nearestIdx(spot);
+    if (spotIdx >= 0) {
+      markLines.push({
+        yAxis: labels[spotIdx],
+        lineStyle: { color: "#fbbf24", type: "dashed", width: 1.8 },
+        label: {
+          formatter: `现价 $${fmtNum(spot, 1)}`,
+          color: "#fbbf24",
+          backgroundColor: "rgba(10, 18, 30, 0.92)",
+          borderColor: "rgba(251, 191, 36, 0.45)",
+          borderWidth: 1,
+          borderRadius: 4,
+          padding: [2, 6],
+          position: "insideStartTop",
+        },
+      });
+    }
+    if (detail?.gamma_flip && items.length > 0 && detail.gamma_flip >= items[0].strike && detail.gamma_flip <= items[items.length - 1].strike) {
+      const flipIdx = nearestIdx(detail.gamma_flip);
+      if (flipIdx >= 0 && flipIdx !== spotIdx) {
+        markLines.push({
+          yAxis: labels[flipIdx],
+          lineStyle: { color: "#a78bfa", type: "dotted", width: 1.6 },
+          label: {
+            formatter: `Flip $${fmtNum(detail.gamma_flip, 1)}`,
+            color: "#c4b5fd",
+            backgroundColor: "rgba(10, 18, 30, 0.92)",
+            borderColor: "rgba(167, 139, 250, 0.45)",
+            borderWidth: 1,
+            borderRadius: 4,
+            padding: [2, 6],
+            position: "insideStartTop",
+          },
+        });
+      }
+    }
+
+    const sortedAbs = [...items].map((it, idx) => ({ idx, mag: Math.abs(it.net_gex) })).sort((a, b) => b.mag - a.mag);
+    const topSet = new Set(sortedAbs.slice(0, 4).map((x) => x.idx));
+
     return {
       backgroundColor: "transparent",
       tooltip: {
@@ -204,26 +293,41 @@ export default function USOptionsPage() {
           return `Strike $${row.strike}<br/>Net GEX: <b>${fmtUsdCompact(row.net_gex)}</b><br/>Call OI: ${(row.call_oi || 0).toLocaleString()} | Put OI: ${(row.put_oi || 0).toLocaleString()}`;
         },
       },
-      grid: { left: 56, right: 16, top: 20, bottom: 28 },
+      grid: { left: 56, right: 44, top: 20, bottom: 28 },
       xAxis: {
-        type: "category",
-        data: items.map((i) => `$${i.strike}`),
-        axisLabel: { color: "#9aa6b2", fontSize: 10 },
-      },
-      yAxis: {
         type: "value",
+        splitNumber: 4,
+        min: (v: { min: number }) => (v.min < 0 ? v.min * 1.24 : 0),
+        max: (v: { max: number }) => (v.max > 0 ? v.max * 1.24 : 0),
         axisLabel: { color: "#9aa6b2", fontSize: 10, formatter: (v: number) => fmtUsdCompact(v) },
         splitLine: { lineStyle: { color: "rgba(148,163,184,0.12)" } },
+      },
+      yAxis: {
+        type: "category",
+        data: labels,
+        axisLabel: { color: "#cbd5e1", fontSize: 11, interval: 0 },
+        axisTick: { alignWithLabel: true },
       },
       series: [
         {
           type: "bar",
-          data: items.map((i) => ({
+          barMaxWidth: 12,
+          markLine: { symbol: "none", silent: true, data: markLines },
+          data: items.map((i, idx) => ({
             value: i.net_gex,
             itemStyle: {
               color: i.net_gex >= 0 ? "#34d399" : "#fb7185",
-              borderRadius: i.net_gex >= 0 ? [3, 3, 0, 0] : [0, 0, 3, 3],
+              borderRadius: i.net_gex >= 0 ? [0, 4, 4, 0] : [4, 0, 0, 4],
             },
+            label: topSet.has(idx)
+              ? {
+                  show: true,
+                  position: i.net_gex >= 0 ? "right" : "left",
+                  formatter: fmtUsdCompact(i.net_gex),
+                  color: "#e2e8f0",
+                  fontSize: 10,
+                }
+              : { show: false },
           })),
         },
       ],
@@ -263,7 +367,7 @@ export default function USOptionsPage() {
   const scanCols = [
     {
       title: "标的",
-      width: 90,
+      width: 68,
       fixed: "left" as const,
       render: (_: any, r: USTickerSummary) => (
         <Button
@@ -278,32 +382,32 @@ export default function USOptionsPage() {
     },
     {
       title: "现价 / 涨跌",
-      width: 140,
+      width: 96,
       render: (_: any, r: USTickerSummary) =>
         r.spot_price > 0 ? (
-          <span className="cm-number--mono">
-            ${fmtNum(r.spot_price, 2)}{" "}
-            <span style={{ color: (r.change_pct ?? 0) >= 0 ? "var(--cm-success)" : "var(--cm-danger)" }}>
-              ({(r.change_pct ?? 0) >= 0 ? "+" : ""}{fmtNum(r.change_pct, 2)}%)
-            </span>
-          </span>
+          <div className="cm-number--mono" style={{ lineHeight: 1.25 }}>
+            <div style={{ fontWeight: 600 }}>${fmtNum(r.spot_price, 2)}</div>
+            <div style={{ fontSize: 11, color: (r.change_pct ?? 0) >= 0 ? "var(--cm-success)" : "var(--cm-danger)" }}>
+              {(r.change_pct ?? 0) >= 0 ? "+" : ""}{fmtNum(r.change_pct, 2)}%
+            </div>
+          </div>
         ) : (
           <Text className="cm-muted">扫描中...</Text>
         ),
     },
     {
       title: "IV30",
-      width: 85,
+      width: 68,
       sorter: (a: USTickerSummary, b: USTickerSummary) => (a.iv30 || 0) - (b.iv30 || 0),
-      render: (_: any, r: USTickerSummary) => (r.iv30 > 0 ? `${fmtNum(r.iv30, 1)}%` : "—"),
+      render: (_: any, r: USTickerSummary) => <span className="cm-number--mono" style={{ whiteSpace: "nowrap" }}>{r.iv30 > 0 ? `${fmtNum(r.iv30, 1)}%` : "—"}</span>,
     },
     {
       title: "Net GEX",
-      width: 115,
+      width: 95,
       sorter: (a: USTickerSummary, b: USTickerSummary) => (a.total_net_gex || 0) - (b.total_net_gex || 0),
       render: (_: any, r: USTickerSummary) =>
         r.spot_price > 0 ? (
-          <span style={{ fontWeight: 600, color: r.gex_regime === "negative" ? "var(--cm-danger)" : "var(--cm-success)" }}>
+          <span className="cm-number--mono" style={{ fontWeight: 600, whiteSpace: "nowrap", color: r.gex_regime === "negative" ? "var(--cm-danger)" : "var(--cm-success)" }}>
             {fmtUsdCompact(r.total_net_gex)}
           </span>
         ) : (
@@ -312,17 +416,17 @@ export default function USOptionsPage() {
     },
     {
       title: "Gamma Flip",
-      width: 100,
-      render: (_: any, r: USTickerSummary) => (r.gamma_flip ? `$${fmtNum(r.gamma_flip, 1)}` : "—"),
+      width: 82,
+      render: (_: any, r: USTickerSummary) => <span className="cm-number--mono" style={{ whiteSpace: "nowrap" }}>{r.gamma_flip ? `$${fmtNum(r.gamma_flip, 1)}` : "—"}</span>,
     },
     {
       title: "Put / Call Wall",
-      width: 135,
+      width: 112,
       render: (_: any, r: USTickerSummary) =>
         r.put_wall || r.call_wall ? (
-          <span className="cm-number--mono">
-            <span style={{ color: "var(--cm-danger)" }}>{fmtPrice(r.put_wall, 1)}</span> /{" "}
-            <span style={{ color: "var(--cm-success)" }}>{fmtPrice(r.call_wall, 1)}</span>
+          <span className="cm-number--mono" style={{ whiteSpace: "nowrap" }}>
+            <span style={{ color: "var(--cm-danger)" }}>{fmtPrice(r.put_wall, 0)}</span> /{" "}
+            <span style={{ color: "var(--cm-success)" }}>{fmtPrice(r.call_wall, 0)}</span>
           </span>
         ) : (
           "—"
@@ -330,11 +434,11 @@ export default function USOptionsPage() {
     },
     {
       title: "期限结构",
-      width: 125,
+      width: 116,
       render: (_: any, r: USTickerSummary) =>
         r.front_iv > 0 ? (
-          <Space size={4}>
-            <span style={{ fontSize: 12 }}>{fmtNum(r.front_iv, 0)}/{fmtNum(r.back_iv, 0)}%</span>
+          <Space size={4} style={{ whiteSpace: "nowrap" }}>
+            <span className="cm-number--mono" style={{ fontSize: 12 }}>{fmtNum(r.front_iv, 0)}/{fmtNum(r.back_iv, 0)}%</span>
             {r.term_inverted && <Tag size="small" color="red">倒挂</Tag>}
           </Space>
         ) : (
@@ -343,30 +447,37 @@ export default function USOptionsPage() {
     },
     {
       title: "25D Skew",
-      width: 88,
-      render: (_: any, r: USTickerSummary) =>
-        r.spot_price > 0 ? `${(r.skew_25 ?? 0) >= 0 ? "+" : ""}${fmtNum(r.skew_25, 1)}%` : "—",
+      width: 74,
+      render: (_: any, r: USTickerSummary) => (
+        <span className="cm-number--mono" style={{ whiteSpace: "nowrap" }}>
+          {r.spot_price > 0 ? `${(r.skew_25 ?? 0) >= 0 ? "+" : ""}${fmtNum(r.skew_25, 1)}%` : "—"}
+        </span>
+      ),
     },
     {
-      title: "P/C 成交比",
-      width: 90,
-      render: (_: any, r: USTickerSummary) => (r.pc_vol_ratio > 0 ? fmtNum(r.pc_vol_ratio, 2) : "—"),
+      title: "P/C 比",
+      width: 62,
+      render: (_: any, r: USTickerSummary) => <span className="cm-number--mono">{r.pc_vol_ratio > 0 ? fmtNum(r.pc_vol_ratio, 2) : "—"}</span>,
     },
     {
       title: "UOA 异动",
-      width: 125,
+      width: 92,
       sorter: (a: USTickerSummary, b: USTickerSummary) => (a.top_uoa_prem_usd || 0) - (b.top_uoa_prem_usd || 0),
       render: (_: any, r: USTickerSummary) =>
         (r.uoa_count || 0) > 0 ? (
-          <span style={{ color: (r.top_uoa_prem_usd || 0) >= 1e6 ? "var(--cm-warning)" : undefined, fontWeight: 600 }}>
-            {r.uoa_count}笔 · {fmtUsdCompact(r.top_uoa_prem_usd)}
-          </span>
+          <div className="cm-number--mono" style={{ lineHeight: 1.25 }}>
+            <div style={{ fontWeight: 700, color: (r.top_uoa_prem_usd || 0) >= 1e6 ? "var(--cm-warning)" : "var(--cm-primary)" }}>
+              {fmtUsdUnsigned(r.top_uoa_prem_usd)}
+            </div>
+            <div className="cm-muted" style={{ fontSize: 11 }}>{r.uoa_count} 笔</div>
+          </div>
         ) : (
           <Text className="cm-muted">0</Text>
         ),
     },
     {
       title: "雷达标签",
+      width: 195,
       render: (_: any, r: USTickerSummary) => (
         <Space size={4} wrap>
           {(r.signals || []).map((s, i) => (
@@ -406,14 +517,20 @@ export default function USOptionsPage() {
     { title: "Delta", width: 70, render: (_: any, r: USOptionContract) => fmtNum(r.delta, 2) },
     {
       title: "预估权利金",
-      width: 115,
+      width: 110,
       render: (_: any, r: USOptionContract) => (
-        <span style={{ fontWeight: 700, color: (r.premium_usd || 0) >= 1e6 ? "var(--cm-warning)" : "var(--cm-primary)" }}>
-          {fmtUsdCompact(r.premium_usd)}
+        <span className="cm-number--mono" style={{ fontWeight: 700, color: (r.premium_usd || 0) >= 1e6 ? "var(--cm-warning)" : "var(--cm-primary)" }}>
+          {fmtUsdUnsigned(r.premium_usd)}
         </span>
       ),
     },
   ];
+
+  const displayedUOA = useMemo(() => {
+    const list = detail?.uoa_contracts || [];
+    if (!hideDeepITM) return list;
+    return list.filter((c) => Math.abs(c.delta || 0) <= 0.85);
+  }, [detail, hideDeepITM]);
 
   return (
     <div className="cm-page">
@@ -429,7 +546,7 @@ export default function USOptionsPage() {
               </Tag>
             )}
           </Space>
-          <Text className="cm-muted" style={{ fontSize: 12 }}>
+          <Text className="cm-muted" style={{ fontSize: 12, display: "block", marginTop: 4 }}>
             统一美股 BS(r=4.3%) 口径扫描观察池 GEX / Gamma Flip / 0DTE / 期限倒挂 / 异动期权大单（Vol/OI 爆发），点击任意标的查看完整雷达
           </Text>
         </div>
@@ -470,6 +587,7 @@ export default function USOptionsPage() {
           data={filteredItems}
           pagination={false}
           scroll={{ x: "max-content" }}
+          rowClassName={(record: USTickerSummary) => (record.symbol === selectedSym ? "cm-row--selected" : "")}
           onRow={(record: USTickerSummary) => ({
             onClick: () => setSelectedSym(record.symbol),
             style: { cursor: "pointer" },
@@ -504,26 +622,34 @@ export default function USOptionsPage() {
 
             <div className="cm-grid2">
               <div className="cm-card" style={{ padding: 14 }}>
-                <Title heading={6} style={{ margin: "0 0 8px" }}>{detail.symbol} 行权价 Net GEX 分布</Title>
-                <EChart option={gexOption} height={250} />
+                <Title heading={6} style={{ margin: "0 0 8px" }}>
+                  {detail.symbol} Gamma Profile（Y 轴=行权价 · 右绿护盘 / 左红加速）
+                </Title>
+                <EChart option={gexOption} height={360} />
               </div>
               <div className="cm-card" style={{ padding: 14 }}>
                 <Title heading={6} style={{ margin: "0 0 8px" }}>
                   {detail.symbol} IV 期限结构（近 {fmtNum(detail.front_iv, 1)}% / 远 {fmtNum(detail.back_iv, 1)}%）
                 </Title>
-                <EChart option={termOption} height={250} />
+                <EChart option={termOption} height={360} />
               </div>
             </div>
 
             <div className="cm-card" style={{ padding: 14 }}>
-              <Title heading={6} style={{ margin: "0 0 8px" }}>
-                {detail.symbol} 异动期权合约榜（UOA：Vol/OI 爆发 + 高权利金）
-              </Title>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, flexWrap: "wrap", gap: 8 }}>
+                <Title heading={6} style={{ margin: 0 }}>
+                  {detail.symbol} 异动期权合约榜（UOA：Vol/OI 爆发 + 高权利金）
+                </Title>
+                <Space size={8}>
+                  <Switch size="small" checked={hideDeepITM} onChange={setHideDeepITM} />
+                  <Text className="cm-muted" style={{ fontSize: 12 }}>过滤深度实值 (|Δ|&gt;0.85)</Text>
+                </Space>
+              </div>
               <Table
                 size="small"
                 rowKey="option"
                 columns={uoaCols as any}
-                data={detail.uoa_contracts || []}
+                data={displayedUOA}
                 pagination={{ pageSize: 10 }}
                 scroll={{ x: "max-content" }}
               />
