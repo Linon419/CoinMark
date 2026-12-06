@@ -54,7 +54,9 @@ type Squeeze4HStatus struct {
 	BBTop         float64 `json:"bb_top"`
 	BBMid         float64 `json:"bb_mid"`
 	BBBot         float64 `json:"bb_bot"`
-	IsChokeBBW    bool    `json:"is_choke_bbw"` // BBW% <= 1.8%
+	IsChokeBBW    bool    `json:"is_choke_bbw"`    // BBW% <= 1.8%
+	FireCloseTime int64   `json:"fire_close_time"` // close time of the bar that fired, 0 if none
+	Error         string  `json:"error,omitempty"` // set when klines could not be loaded
 }
 
 type DVOLPoint struct {
@@ -669,6 +671,7 @@ type squeezeCandle struct {
 func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 	out := Squeeze4HStatus{Symbol: symbol, Level: "normal", Fire: "none", FireAgoBars: -1}
 	if len(candles) < 25 {
+		out.Error = "4H K 线不足，无法计算"
 		return out
 	}
 	liveClose := candles[len(candles)-1].close
@@ -687,13 +690,9 @@ func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 			tr[i] = math.Max(hl, math.Max(hc, lc))
 		}
 	}
-	ema := make([]float64, n)
 	atr := make([]float64, n)
-	alpha := 2.0 / float64(period+1)
-	ema[0] = closed[0].close
 	atr[0] = tr[0]
 	for i := 1; i < n; i++ {
-		ema[i] = alpha*closed[i].close + (1-alpha)*ema[i-1]
 		if i < period {
 			var sum float64
 			for j := 0; j <= i; j++ {
@@ -706,10 +705,7 @@ func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 	}
 
 	squeezeBars := 0
-	armedSqueeze := false
-	barsSinceSqRelease := 0
-	lastFire := "none"
-	lastFireIdx := -1
+	bars := make([]squeezeBar, n)
 	var lastBBTop, lastBBMid, lastBBBot, lastBBW, lastRatio float64
 	var lastIsSq bool
 	lastLevel := "normal"
@@ -728,8 +724,9 @@ func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 		sd := math.Sqrt(vsum / float64(period))
 		bbTop := mid + 2.0*sd
 		bbBot := mid - 2.0*sd
-		kcTop := ema[i] + 1.5*atr[i]
-		kcBot := ema[i] - 1.5*atr[i]
+		// Keltner shares the Bollinger midline (TTM convention), so "BB inside KC" is purely a width test.
+		kcTop := mid + 1.5*atr[i]
+		kcBot := mid - 1.5*atr[i]
 
 		bbW := bbTop - bbBot
 		kcW := kcTop - kcBot
@@ -742,31 +739,10 @@ func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 			ratio = bbW / kcW
 		}
 		isSq := bbTop < kcTop && bbBot > kcBot
+		bars[i] = squeezeBar{isSq: isSq, close: closed[i].close, bbTop: bbTop, bbBot: bbBot}
 		if isSq {
 			squeezeBars++
-			barsSinceSqRelease = 0
-			if squeezeBars >= 5 {
-				armedSqueeze = true
-			}
 		} else {
-			if armedSqueeze {
-				barsSinceSqRelease++
-				if closed[i].close > bbTop {
-					lastFire = "up"
-					lastFireIdx = i
-					armedSqueeze = false
-					barsSinceSqRelease = 0
-				} else if closed[i].close < bbBot {
-					lastFire = "down"
-					lastFireIdx = i
-					armedSqueeze = false
-					barsSinceSqRelease = 0
-				} else if barsSinceSqRelease >= 2 {
-					// Release fizzled without body breakout within 2 bars -> disarm to prevent stale fires
-					armedSqueeze = false
-					barsSinceSqRelease = 0
-				}
-			}
 			squeezeBars = 0
 		}
 
@@ -788,9 +764,14 @@ func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 
 	fire := "none"
 	fireAgo := -1
-	if lastFireIdx >= 0 && (n-1-lastFireIdx) <= 3 {
-		fire = lastFire
-		fireAgo = n - 1 - lastFireIdx
+	var fireCloseTime int64
+	if lastFire, lastFireIdx := detectSqueezeFire(bars[period-1:]); lastFireIdx >= 0 {
+		lastFireIdx += period - 1
+		if n-1-lastFireIdx <= 3 {
+			fire = lastFire
+			fireAgo = n - 1 - lastFireIdx
+			fireCloseTime = closed[lastFireIdx].closeTime
+		}
 	}
 
 	return Squeeze4HStatus{
@@ -808,7 +789,46 @@ func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 		BBMid:         math.Round(lastBBMid*100) / 100,
 		BBBot:         math.Round(lastBBBot*100) / 100,
 		IsChokeBBW:    lastBBW > 0 && lastBBW <= 1.8,
+		FireCloseTime: fireCloseTime,
 	}
+}
+
+type squeezeBar struct {
+	isSq                bool
+	close, bbTop, bbBot float64
+}
+
+// detectSqueezeFire runs the release-window state machine: a squeeze of at least 5 bars arms it, and
+// a close outside the Bollinger Bands on the release bar or the bar after fires. If neither breaks out
+// the setup is dropped, so an old squeeze cannot fire much later. Returns the last fire and its index.
+func detectSqueezeFire(bars []squeezeBar) (string, int) {
+	fire, fireIdx := "none", -1
+	squeezeBars, sinceRelease := 0, 0
+	armed := false
+	for i, b := range bars {
+		if b.isSq {
+			squeezeBars++
+			sinceRelease = 0
+			if squeezeBars >= 5 {
+				armed = true
+			}
+			continue
+		}
+		squeezeBars = 0
+		if !armed {
+			continue
+		}
+		sinceRelease++
+		switch {
+		case b.close > b.bbTop:
+			fire, fireIdx, armed = "up", i, false
+		case b.close < b.bbBot:
+			fire, fireIdx, armed = "down", i, false
+		case sinceRelease >= 2:
+			armed = false
+		}
+	}
+	return fire, fireIdx
 }
 
 func (s *CryptoOptionsService) fetch4HSqueeze(ctx context.Context, symbol string) (Squeeze4HStatus, []squeezeCandle) {
@@ -816,6 +836,8 @@ func (s *CryptoOptionsService) fetch4HSqueeze(ctx context.Context, symbol string
 	u := fmt.Sprintf("https://fapi.binance.com/fapi/v1/klines?symbol=%s&interval=4h&limit=200", symbol)
 	var raw [][]any
 	if err := fetchJSON(ctx, s.client, http.MethodGet, u, nil, nil, &raw); err != nil || len(raw) < 30 {
+		log.Printf("crypto options %s: 4h klines unavailable (n=%d): %v", symbol, len(raw), err)
+		out.Error = "币安 4H K 线拉取失败"
 		return out, nil
 	}
 

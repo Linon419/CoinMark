@@ -2,6 +2,7 @@ package service
 
 import (
 	"math"
+	"math/rand"
 	"testing"
 )
 
@@ -119,31 +120,76 @@ func TestComputePortfolioPayoffCrossExpiry(t *testing.T) {
 	}
 }
 
-func TestEvaluate4HSqueezeReleaseDisarms(t *testing.T) {
-	// Build synthetic candles:
-	// 0..24: wide range (high ATR)
-	// 25..34: ultra-tight range (triggers squeeze >= 5 bars -> armedSqueeze=true)
-	// 35..40: moderate gradual drift expanding BB out of KC WITHOUT closing outside BB (release fizzles -> must disarm!)
-	// 41..42: sudden spike up -> must NOT fire as squeeze breakout because release fizzled > 2 bars ago
+func TestDetectSqueezeFire(t *testing.T) {
+	sq := squeezeBar{isSq: true, close: 100, bbTop: 101, bbBot: 99}
+	in := squeezeBar{close: 100, bbTop: 102, bbBot: 98} // released, close inside the bands
+	up := squeezeBar{close: 103, bbTop: 102, bbBot: 98}
+	down := squeezeBar{close: 97, bbTop: 102, bbBot: 98}
+	rep := func(b squeezeBar, n int) []squeezeBar {
+		out := make([]squeezeBar, n)
+		for i := range out {
+			out[i] = b
+		}
+		return out
+	}
+	seq := func(parts ...[]squeezeBar) []squeezeBar {
+		var out []squeezeBar
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	cases := []struct {
+		name    string
+		bars    []squeezeBar
+		fire    string
+		fireIdx int
+	}{
+		{"breakout on release bar", seq(rep(sq, 5), rep(up, 1)), "up", 5},
+		{"breakdown on second bar after release", seq(rep(sq, 6), rep(in, 1), rep(down, 1)), "down", 7},
+		{"release fizzled, later breakout ignored", seq(rep(sq, 5), rep(in, 2), rep(up, 1)), "none", -1},
+		{"squeeze too short to arm", seq(rep(sq, 4), rep(up, 1)), "none", -1},
+		{"re-squeeze keeps it armed", seq(rep(sq, 5), rep(in, 1), rep(sq, 1), rep(up, 1)), "up", 7},
+	}
+	for _, c := range cases {
+		fire, idx := detectSqueezeFire(c.bars)
+		if fire != c.fire || idx != c.fireIdx {
+			t.Errorf("%s: fire=%s idx=%d, want %s %d", c.name, fire, idx, c.fire, c.fireIdx)
+		}
+	}
+}
+
+func TestSqueezeFlagMatchesWidthRatio(t *testing.T) {
+	// BB inside KC must mean the same thing as "BB narrower than KC". With different midlines
+	// (SMA vs EMA) a trending market breaks that.
+	rng := rand.New(rand.NewSource(7))
 	var candles []squeezeCandle
-	for i := 0; i < 25; i++ {
-		c := 100.0 + float64(i%2)*4.0
-		candles = append(candles, squeezeCandle{closeTime: int64(i), high: c + 5, low: c - 5, close: c})
+	px := 100.0
+	for i := 0; i < 400; i++ {
+		px *= 1 + 0.004*rng.NormFloat64() + 0.0015 // drift so the midlines would separate
+		half := px * (0.002 + 0.006*rng.Float64())
+		candles = append(candles, squeezeCandle{closeTime: int64(i), high: px + half, low: px - half, close: px})
 	}
-	for i := 25; i < 35; i++ {
-		c := 102.0 + float64(i%2)*0.1
-		candles = append(candles, squeezeCandle{closeTime: int64(i), high: c + 0.2, low: c - 0.2, close: c})
+	checked := 0
+	for k := 60; k <= len(candles); k++ {
+		st := evaluate4HSqueeze("TESTUSDT", candles[:k])
+		if math.Abs(st.SqueezeRatio-1) < 0.002 {
+			continue // too close to call after rounding
+		}
+		checked++
+		if st.IsSqueeze != (st.SqueezeRatio < 1) {
+			t.Fatalf("bar %d: is_squeeze=%v but ratio=%.3f", k, st.IsSqueeze, st.SqueezeRatio)
+		}
 	}
-	// Expand range gently so BB widens beyond KC but stays inside BB
-	for i := 35; i < 42; i++ {
-		c := 102.0 + float64((i-35)%2)*1.5
-		candles = append(candles, squeezeCandle{closeTime: int64(i), high: c + 0.3, low: c - 0.3, close: c})
+	if checked < 300 {
+		t.Fatalf("only %d bars checked", checked)
 	}
-	// Add forming candle
-	candles = append(candles, squeezeCandle{closeTime: 42, high: 112, low: 102, close: 110})
-	st := evaluate4HSqueeze("TESTUSDT", candles)
-	if st.Fire != "none" {
-		t.Fatalf("expected fizzled release not to produce stale fire, got fire=%s", st.Fire)
+}
+
+func TestEvaluate4HSqueezeReportsMissingData(t *testing.T) {
+	st := evaluate4HSqueeze("TESTUSDT", make([]squeezeCandle, 10))
+	if st.Error == "" {
+		t.Fatal("short candle history should set an error, not look like a calm market")
 	}
 }
 

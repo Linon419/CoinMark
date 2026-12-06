@@ -290,7 +290,8 @@ func (a *AlertService) NotifyCryptoRadar(ctx context.Context, r *CryptoOptionsRa
 		body := fmt.Sprintf("现价：$%.2f | BBW：%.2f%% | DVOL：%.1f (%.0f%%分位)\nGEX：%s | Put Wall：%s / Call Wall：%s%s",
 			r.SpotPrice, r.Squeeze4H.BBWPercent, r.DVOLCurrent, r.DVOLPercentile90,
 			r.GEXRegime, fmtWallPrice(r.PutWall), fmtWallPrice(r.CallWall), sweet)
-		dedupe := fmt.Sprintf("crypto:fire:%s:%d:%s", r.Currency, r.Squeeze4H.LastCloseTime, r.Squeeze4H.Fire)
+		// Key on the bar that fired: the fire stays visible for 4 bars and must not push on each.
+		dedupe := fmt.Sprintf("crypto:fire:%s:%d:%s", r.Currency, r.Squeeze4H.FireCloseTime, r.Squeeze4H.Fire)
 		a.Emit(ctx, dedupe, "crypto_options", title, body, 6*time.Hour)
 	}
 	// Inversion can last for weeks in a sell-off, so only alert when it starts or ends.

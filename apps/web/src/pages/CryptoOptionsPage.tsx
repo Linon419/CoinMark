@@ -126,6 +126,7 @@ type CryptoRadar = {
     bb_mid: number;
     bb_bot: number;
     is_choke_bbw: boolean;
+    error?: string;
   };
   sweet_spot: boolean;
   term_structure: TermPoint[];
@@ -588,7 +589,9 @@ export default function CryptoOptionsPage() {
                   <span>
                     4H 状态:{" "}
                     <b>
-                      {sq?.fire === "up"
+                      {sq?.error
+                        ? `数据不可用（${sq.error}）`
+                        : sq?.fire === "up"
                         ? "🔥 实体向上破轨"
                         : sq?.fire === "down"
                         ? "🔥 实体向下破轨"
