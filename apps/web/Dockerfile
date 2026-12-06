@@ -1,4 +1,5 @@
-FROM node:20-alpine AS build
+# Build the static bundle natively; QEMU arm64 npm crashes (Illegal instruction) and hangs CI.
+FROM --platform=$BUILDPLATFORM node:20-alpine AS build
 WORKDIR /app
 COPY package.json ./
 RUN npm install
