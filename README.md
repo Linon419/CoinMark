@@ -47,5 +47,6 @@ npm run dev
 ```bash
 cp .env.example .env
 # 按需填写 SOSOVALUE_API_KEY / TG_NOTIFY_BOT_TOKEN / TG_NOTIFY_CHAT_ID
+# 公网部署务必填写 BASIC_AUTH_USER / BASIC_AUTH_PASSWORD（网页登录密码）
 docker compose -f infra/docker-compose.yml up -d --build
 ```
