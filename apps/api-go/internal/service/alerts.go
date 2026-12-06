@@ -56,6 +56,9 @@ type AlertService struct {
 
 	emitMu   sync.Mutex
 	inFlight map[string]bool
+
+	stateMu    sync.Mutex
+	termInvert map[string]bool // last seen IV term inversion per currency
 }
 
 func NewAlertService(store *sqlite.Store, tgEnabled bool, botToken, chatID string) *AlertService {
@@ -66,6 +69,8 @@ func NewAlertService(store *sqlite.Store, tgEnabled bool, botToken, chatID strin
 		chatID:    strings.TrimSpace(chatID),
 		tgEnabled: tgEnabled,
 		inFlight:  make(map[string]bool),
+
+		termInvert: make(map[string]bool),
 	}
 }
 
@@ -288,13 +293,31 @@ func (a *AlertService) NotifyCryptoRadar(ctx context.Context, r *CryptoOptionsRa
 		dedupe := fmt.Sprintf("crypto:fire:%s:%d:%s", r.Currency, r.Squeeze4H.LastCloseTime, r.Squeeze4H.Fire)
 		a.Emit(ctx, dedupe, "crypto_options", title, body, 6*time.Hour)
 	}
-	if r.TermInverted {
-		title := fmt.Sprintf("%s 期权 IV 期限倒挂", r.Currency)
-		body := fmt.Sprintf("近端 IV %.1f%% > 远端 IV %.1f%%（市场定价近期大事件，慎用裸买）\n现价：$%.2f | 25D Skew：%+.1f%%",
-			r.FrontIV, r.BackIV, r.SpotPrice, r.Skew25Front)
-		dedupe := fmt.Sprintf("crypto:term_inv:%s:%s", r.Currency, time.Now().UTC().Format("2006-01-02"))
+	// Inversion can last for weeks in a sell-off, so only alert when it starts or ends.
+	a.stateMu.Lock()
+	flipped := termInversionChanged(a.termInvert, r.Currency, r.TermInverted)
+	a.stateMu.Unlock()
+	if flipped {
+		state, title := "off", fmt.Sprintf("%s 期权 IV 期限倒挂解除", r.Currency)
+		hint := "近端 IV 回落到远端以下，近期事件溢价消退"
+		if r.TermInverted {
+			state, title = "on", fmt.Sprintf("%s 期权 IV 期限倒挂", r.Currency)
+			hint = "市场定价近期大事件，慎用裸买"
+		}
+		body := fmt.Sprintf("近端 IV %.1f%% / 远端 IV %.1f%%（%s）\n现价：$%.2f | 25D Skew：%+.1f%%",
+			r.FrontIV, r.BackIV, hint, r.SpotPrice, r.Skew25Front)
+		// One alert per direction per day, in case it flaps around the threshold.
+		dedupe := fmt.Sprintf("crypto:term_inv:%s:%s:%s", r.Currency, state, time.Now().UTC().Format("2006-01-02"))
 		a.Emit(ctx, dedupe, "crypto_options", title, body, 12*time.Hour)
 	}
+}
+
+// termInversionChanged records the latest inversion state and reports whether it flipped.
+// The first observation after a restart only sets the baseline.
+func termInversionChanged(state map[string]bool, currency string, inverted bool) bool {
+	prev, seen := state[currency]
+	state[currency] = inverted
+	return seen && prev != inverted
 }
 
 func (a *AlertService) NotifyUSDetail(ctx context.Context, d *USTickerDetail) {
@@ -302,14 +325,23 @@ func (a *AlertService) NotifyUSDetail(ctx context.Context, d *USTickerDetail) {
 		return
 	}
 	prefs := a.GetPrefs(ctx)
-	if len(d.UOAContracts) > 0 && d.UOAContracts[0].PremiumUSD >= prefs.USUOAMinPremiumUSD {
+	// Only push when the top contract is also a big slice of the ticker's whole tape; on SPY/QQQ a
+	// $10M+ contract is routine every day.
+	if len(d.UOAContracts) > 0 && d.UOAContracts[0].PremiumUSD >= prefs.USUOAMinPremiumUSD &&
+		d.UOAContracts[0].PremShare >= usUOAConcMinSharePct {
 		top := d.UOAContracts[0]
+		side := map[string]string{"buy": "偏主动买", "sell": "偏主动卖", "mid": "中间价成交"}[top.Side]
+		if side == "" {
+			side = "方向未知"
+		}
 		title := fmt.Sprintf("美股期权大额异动 · %s %s %.0f%s", d.Symbol, top.Expiry, top.Strike, top.Type)
-		body := fmt.Sprintf("成交 %.0f 张 / OI %.0f (%.1fx) | 预估权利金 $%.0f万\n现价：$%.2f (%+.2f%%) | IV30：%.1f%% | GEX：%s",
-			top.Volume, top.OpenInterest, top.VolOIRatio, top.PremiumUSD/1e4,
+		body := fmt.Sprintf("成交 %.0f 张 / OI %.0f (%.1fx) | 预估权利金 $%.0f万（占全天 %.1f%%，%s·推断）\n现价：$%.2f (%+.2f%%) | IV30：%.1f%% | GEX：%s",
+			top.Volume, top.OpenInterest, top.VolOIRatio, top.PremiumUSD/1e4, top.PremShare, side,
 			d.SpotPrice, d.ChangePct, d.IV30, d.GEXRegime)
-		dedupe := fmt.Sprintf("us:uoa:%s:%s:%s", d.Symbol, top.Option, time.Now().UTC().Format("2006-01-02"))
-		a.Emit(ctx, dedupe, "us_options", title, body, 12*time.Hour)
+		// Key on the trading session, not the calendar day: the delayed chain keeps showing Friday's
+		// tape all weekend, and the cooldown must outlast that.
+		dedupe := fmt.Sprintf("us:uoa:%s:%s:%s", d.Symbol, top.Option, usSessionDate(d.LastTradeTime, time.Now()))
+		a.Emit(ctx, dedupe, "us_options", title, body, 7*24*time.Hour)
 	}
 }
 

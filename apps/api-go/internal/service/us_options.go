@@ -50,6 +50,8 @@ type USOptionContract struct {
 	Gamma        float64 `json:"gamma"`
 	Theta        float64 `json:"theta"`
 	Vega         float64 `json:"vega"`
+	PremShare    float64 `json:"prem_share"`     // % of the ticker's total traded option premium
+	Side         string  `json:"side,omitempty"` // buy | sell | mid, inferred from last vs bid/ask
 }
 
 type USTickerSummary struct {
@@ -60,6 +62,8 @@ type USTickerSummary struct {
 	ChangePct     float64  `json:"change_pct"`
 	IV30          float64  `json:"iv30"`
 	IV30Change    float64  `json:"iv30_change"`
+	RV10D         float64  `json:"rv_10d"`        // realized vol over the last 10 sessions, %
+	RV21D         float64  `json:"rv_21d"`        // realized vol over the last 21 sessions, %
 	TotalNetGEX   float64  `json:"total_net_gex"` // USD per 1% spot move
 	GEXRegime     string   `json:"gex_regime"`    // positive | negative
 	GammaFlip     *float64 `json:"gamma_flip"`
@@ -113,7 +117,28 @@ type USOptionsService struct {
 	lastScanTS  int64
 	sf          singleflight.Group
 	onAlert     func(ctx context.Context, detail *USTickerDetail)
+	histMu      sync.Mutex
+	hist        map[string]usHistCache
 }
+
+type dailyClose struct {
+	Date  string  `json:"date"`
+	Close float64 `json:"close"`
+}
+
+type usHistCache struct {
+	closes    []dailyClose
+	fetchedAt time.Time
+}
+
+const (
+	usUOAMinDTE          = 3.0  // 1-2 day contracts always show huge Vol/OI because they are new
+	usUOAMinAbsDelta     = 0.15 // below this: lottery tickets
+	usUOAMaxAbsDelta     = 0.70 // above this: stock replacement, dividend and box trades
+	usUOAConcMinPremUSD  = 1e6
+	usUOAConcMinSharePct = 2.0 // one contract took at least this share of all premium traded
+	usHistTTL            = 6 * time.Hour
+)
 
 func NewUSOptionsService(store *sqlite.Store, defaultWatchlistCSV string) *USOptionsService {
 	var def []string
@@ -130,6 +155,7 @@ func NewUSOptionsService(store *sqlite.Store, defaultWatchlistCSV string) *USOpt
 		client:      newHTTPClient(25 * time.Second),
 		defaultList: def,
 		details:     make(map[string]*USTickerDetail),
+		hist:        make(map[string]usHistCache),
 	}
 }
 
@@ -192,6 +218,13 @@ func (s *USOptionsService) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// Outside the session the delayed chain does not change; scan hourly.
+				s.mu.RLock()
+				last := s.lastScanTS
+				s.mu.RUnlock()
+				if !usMarketActive(time.Now()) && time.Now().Unix()-last < 3600 {
+					continue
+				}
 				s.TriggerScan(ctx, true)
 			}
 		}
@@ -427,7 +460,7 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 	allContracts := make([]gexContract, 0, 512)
 	uoaList := make([]USOptionContract, 0, 32)
 
-	var totalNetGEX, totalCallOI, totalPutOI, totalCallVol, totalPutVol float64
+	var totalNetGEX, totalCallOI, totalPutOI, totalCallVol, totalPutVol, totalPremUSD float64
 
 	for _, o := range resp.Data.Options {
 		exp, strike, isCall, ok := parseOCCOption(o.Option, symbol)
@@ -527,28 +560,29 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 		}
 
 		// UOA Detection (Unusual Options Activity)
-		if dte >= 0.5 && o.Volume >= 200 {
-			mid := o.LastTradePrice
-			if o.Bid > 0 && o.Ask > 0 {
-				mid = 0.5 * (o.Bid + o.Ask)
-			}
-			premUSD := o.Volume * mid * 100.0
+		mid := o.LastTradePrice
+		if o.Bid > 0 && o.Ask > 0 {
+			mid = 0.5 * (o.Bid + o.Ask)
+		}
+		premUSD := o.Volume * mid * 100.0
+		totalPremUSD += premUSD
+		if o.Volume >= 200 {
 			oiBase := o.OpenInterest
 			if oiBase < 1 {
 				oiBase = 1
 			}
 			volOI := o.Volume / oiBase
-			if (volOI >= 1.25 && premUSD >= 100000) || (volOI >= 2.0 && premUSD >= 50000) {
+			delta := o.Delta
+			gamma := o.Gamma
+			if delta == 0 && ivDec > 0.01 {
+				bs := BSPriceWithRate(spot, strike, tYears, ivDec, usRiskFreeRate, isCall)
+				delta = bs.Delta
+				gamma = bs.Gamma
+			}
+			if isUOACandidate(dte, o.Volume, volOI, premUSD, math.Abs(delta)) {
 				typ := "P"
 				if isCall {
 					typ = "C"
-				}
-				delta := o.Delta
-				gamma := o.Gamma
-				if delta == 0 && ivDec > 0.01 {
-					bs := BSPriceWithRate(spot, strike, tYears, ivDec, usRiskFreeRate, isCall)
-					delta = bs.Delta
-					gamma = bs.Gamma
 				}
 				uoaList = append(uoaList, USOptionContract{
 					Option:       o.Option,
@@ -569,12 +603,18 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 					Gamma:        math.Round(gamma*10000) / 10000,
 					Theta:        math.Round(o.Theta*1000) / 1000,
 					Vega:         math.Round(o.Vega*1000) / 1000,
+					Side:         inferTradeSide(o.LastTradePrice, o.Bid, o.Ask),
 				})
 			}
 		}
 	}
 
 	sort.Slice(uoaList, func(i, j int) bool { return uoaList[i].PremiumUSD > uoaList[j].PremiumUSD })
+	if totalPremUSD > 0 {
+		for i := range uoaList {
+			uoaList[i].PremShare = math.Round(uoaList[i].PremiumUSD/totalPremUSD*10000) / 100
+		}
+	}
 	topUOAPrem := 0.0
 	if len(uoaList) > 0 {
 		topUOAPrem = uoaList[0].PremiumUSD
@@ -585,24 +625,12 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 	}
 
 	// Strike GEX around spot (+/- 20%) & Put/Call Walls over [0.6*spot, 1.4*spot]
-	var putWall, callWall, maxPutMag, maxCallMag, maxAbsGEX float64
-	for _, st := range strikeMap {
-		if st.Strike >= spot*0.60 && st.Strike <= spot*1.40 {
-			if math.Abs(st.PutGEX) > maxPutMag {
-				maxPutMag = math.Abs(st.PutGEX)
-				putWall = st.Strike
-			}
-			if st.CallGEX > maxCallMag {
-				maxCallMag = st.CallGEX
-				callWall = st.Strike
-			}
-			if a := math.Abs(st.NetGEX); a > maxAbsGEX {
-				maxAbsGEX = a
-			}
-		}
-	}
+	putWall, callWall, maxAbsGEX := pickWalls(strikeMap, spot)
 	hiUS := math.Max(spot*1.20, callWall*1.02)
-	loUS := math.Min(spot*0.80, putWall*0.98)
+	loUS := spot * 0.80
+	if putWall > 0 {
+		loUS = math.Min(loUS, putWall*0.98)
+	}
 	minSigUS := maxAbsGEX * 0.02
 	strikeList := make([]StrikeGEX, 0, len(strikeMap))
 	for _, st := range strikeMap {
@@ -626,12 +654,13 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 			skew = math.Round((eb.put25IV-eb.call25IV)*100) / 100
 		}
 		termList = append(termList, TermStructurePoint{
-			Expiry: eb.expiryStr,
-			DTE:    math.Round(eb.dte*10) / 10,
-			ATMIV:  math.Round(eb.atmIV*100) / 100,
-			Skew25: skew,
-			CallOI: eb.callOI,
-			PutOI:  eb.putOI,
+			Expiry:  eb.expiryStr,
+			DTE:     math.Round(eb.dte*10) / 10,
+			ATMIV:   math.Round(eb.atmIV*100) / 100,
+			Skew25:  skew,
+			CallOI:  eb.callOI,
+			PutOI:   eb.putOI,
+			MovePct: math.Round(eb.atmIV*math.Sqrt(math.Max(eb.dte, 0)/365)*100) / 100,
 		})
 		if eb.dte >= 1 && eb.dte <= 35 && eb.callOI+eb.putOI > maxPainOI {
 			maxPainOI = eb.callOI + eb.putOI
@@ -709,10 +738,8 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 	if termInverted {
 		signals = append(signals, "期限倒挂")
 	}
-	if topUOAPrem >= 1000000 {
-		signals = append(signals, "百万级UOA")
-	} else if uoaCount >= 5 {
-		signals = append(signals, "异动活跃")
+	if uoaConcentrated(topUOAPrem, totalPremUSD) {
+		signals = append(signals, "UOA集中")
 	}
 	if math.Abs(skew25) >= 8 {
 		if skew25 > 0 {
@@ -720,6 +747,13 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 		} else {
 			signals = append(signals, "Call抢筹")
 		}
+	}
+
+	var rv10, rv21 float64
+	if hist := s.dailyHistory(ctx, symbol); len(hist) > 0 {
+		closes := appendSpotIfHistoryLags(hist, resp.Data.LastTradeTime, spot)
+		rv10 = dailyRealizedVol(closes, 10)
+		rv21 = dailyRealizedVol(closes, 21)
 	}
 
 	return &USTickerDetail{
@@ -731,6 +765,8 @@ func (s *USOptionsService) FetchTicker(ctx context.Context, symbol string) (*UST
 			ChangePct:     math.Round(resp.Data.PriceChangePercent*100) / 100,
 			IV30:          math.Round(iv30*100) / 100,
 			IV30Change:    math.Round(resp.Data.IV30Change*100) / 100,
+			RV10D:         rv10,
+			RV21D:         rv21,
 			TotalNetGEX:   math.Round(totalNetGEX),
 			GEXRegime:     regime,
 			GammaFlip:     gammaFlip,
@@ -807,4 +843,145 @@ func (s *USOptionsService) FetchLiveContracts(ctx context.Context, symbol string
 		})
 	}
 	return spot, out, nil
+}
+
+// pickWalls returns the strike with the largest put exposure at or below spot, the strike with the
+// largest call exposure at or above spot (both within 0.6x-1.4x spot), and the largest |net GEX| there.
+func pickWalls(strikes map[float64]*StrikeGEX, spot float64) (putWall, callWall, maxAbsGEX float64) {
+	var maxPutMag, maxCallMag float64
+	for _, st := range strikes {
+		if st.Strike < spot*0.60 || st.Strike > spot*1.40 {
+			continue
+		}
+		if st.Strike <= spot && math.Abs(st.PutGEX) > maxPutMag {
+			maxPutMag = math.Abs(st.PutGEX)
+			putWall = st.Strike
+		}
+		if st.Strike >= spot && st.CallGEX > maxCallMag {
+			maxCallMag = st.CallGEX
+			callWall = st.Strike
+		}
+		if a := math.Abs(st.NetGEX); a > maxAbsGEX {
+			maxAbsGEX = a
+		}
+	}
+	return putWall, callWall, maxAbsGEX
+}
+
+// usMarketActive reports whether the delayed CBOE chain can still change: weekdays 09:25-16:20 New York
+// time. Exchange holidays are not modelled; they just get scanned like a normal day.
+func usMarketActive(t time.Time) bool {
+	ny := t.In(nyLocation)
+	if ny.Weekday() == time.Saturday || ny.Weekday() == time.Sunday {
+		return false
+	}
+	mins := ny.Hour()*60 + ny.Minute()
+	return mins >= 9*60+25 && mins <= 16*60+20
+}
+
+// usSessionDate returns the trading date the chain belongs to, so alerts key on the session rather than
+// on the calendar day they happen to be sent.
+func usSessionDate(lastTradeTime string, now time.Time) string {
+	if len(lastTradeTime) >= 10 {
+		if _, err := time.Parse("2006-01-02", lastTradeTime[:10]); err == nil {
+			return lastTradeTime[:10]
+		}
+	}
+	return now.In(nyLocation).Format("2006-01-02")
+}
+
+// inferTradeSide guesses the aggressor from where the last trade printed inside the closing spread.
+// It only sees the final print, so it is a hint, not a tape read.
+func inferTradeSide(last, bid, ask float64) string {
+	if last <= 0 || bid <= 0 || ask <= bid {
+		return ""
+	}
+	edge := 0.25 * (ask - bid)
+	switch {
+	case last >= ask-edge:
+		return "buy"
+	case last <= bid+edge:
+		return "sell"
+	default:
+		return "mid"
+	}
+}
+
+func isUOACandidate(dte, volume, volOI, premUSD, absDelta float64) bool {
+	if dte < usUOAMinDTE || volume < 200 || absDelta < usUOAMinAbsDelta || absDelta > usUOAMaxAbsDelta {
+		return false
+	}
+	return (volOI >= 1.25 && premUSD >= 100000) || (volOI >= 2.0 && premUSD >= 50000)
+}
+
+// uoaConcentrated is true when one contract is both large and a big slice of the ticker's whole tape.
+func uoaConcentrated(topPremUSD, totalPremUSD float64) bool {
+	return totalPremUSD > 0 && topPremUSD >= usUOAConcMinPremUSD && topPremUSD/totalPremUSD*100 >= usUOAConcMinSharePct
+}
+
+// dailyRealizedVol annualizes (sqrt 252) the sample std of the last n daily log returns, in percent.
+func dailyRealizedVol(closes []float64, n int) float64 {
+	if len(closes) < n+1 {
+		return 0
+	}
+	closes = closes[len(closes)-n-1:]
+	rets := make([]float64, 0, n)
+	for i := 1; i < len(closes); i++ {
+		if closes[i-1] > 0 && closes[i] > 0 {
+			rets = append(rets, math.Log(closes[i]/closes[i-1]))
+		}
+	}
+	if len(rets) < 2 {
+		return 0
+	}
+	var mean float64
+	for _, r := range rets {
+		mean += r
+	}
+	mean /= float64(len(rets))
+	var v float64
+	for _, r := range rets {
+		v += (r - mean) * (r - mean)
+	}
+	return math.Round(math.Sqrt(v/float64(len(rets)-1))*math.Sqrt(252)*100*100) / 100
+}
+
+// appendSpotIfHistoryLags returns the closes, adding the chain's spot when CBOE's daily history has not
+// caught up with the latest session yet (it usually lags by one day).
+func appendSpotIfHistoryLags(hist []dailyClose, lastTradeTime string, spot float64) []float64 {
+	closes := make([]float64, 0, len(hist)+1)
+	for _, h := range hist {
+		closes = append(closes, h.Close)
+	}
+	if len(hist) > 0 && len(lastTradeTime) >= 10 && lastTradeTime[:10] > hist[len(hist)-1].Date && spot > 0 {
+		closes = append(closes, spot)
+	}
+	return closes
+}
+
+// dailyHistory returns the last ~60 daily closes for a ticker, cached for usHistTTL. Errors return the
+// stale cache (or nil) so a history outage never breaks the chain scan.
+func (s *USOptionsService) dailyHistory(ctx context.Context, symbol string) []dailyClose {
+	s.histMu.Lock()
+	cached, ok := s.hist[symbol]
+	s.histMu.Unlock()
+	if ok && time.Since(cached.fetchedAt) < usHistTTL {
+		return cached.closes
+	}
+	var resp struct {
+		Data []dailyClose `json:"data"`
+	}
+	u := fmt.Sprintf("https://cdn-api.cboe.com/api/global/delayed_quotes/charts/historical/%s.json", symbol)
+	if err := fetchJSON(ctx, s.client, http.MethodGet, u, nil, cboeHeaders, &resp); err != nil || len(resp.Data) == 0 {
+		log.Printf("us options %s: daily history unavailable: %v", symbol, err)
+		return cached.closes
+	}
+	closes := resp.Data
+	if len(closes) > 60 {
+		closes = closes[len(closes)-60:]
+	}
+	s.histMu.Lock()
+	s.hist[symbol] = usHistCache{closes: closes, fetchedAt: time.Now()}
+	s.histMu.Unlock()
+	return closes
 }

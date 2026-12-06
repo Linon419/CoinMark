@@ -20,6 +20,7 @@ type TermPoint = {
   dte: number;
   atm_iv: number;
   skew_25: number;
+  move_pct: number;
   call_oi: number;
   put_oi: number;
 };
@@ -37,6 +38,54 @@ type BlockTrade = {
   iv: number;
   index_price: number;
   is_block: boolean;
+};
+
+type BlockStructure = {
+  block_id: string;
+  timestamp_ms: number;
+  label: string;
+  legs: string[];
+  premium_usd: number;
+  net_delta_coin: number;
+  net_gamma_coin: number;
+  net_theta_usd: number;
+  net_vega_usd: number;
+  hedged: boolean;
+};
+
+type BlockFlow = {
+  window_hours: number;
+  block_count: number;
+  hedged_count: number;
+  net_delta_coin: number;
+  net_delta_usd: number;
+  net_gamma_coin: number;
+  net_theta_usd: number;
+  net_vega_usd: number;
+  bias: "bullish" | "bearish" | "neutral" | "insufficient";
+  vol_bias: "long_vol" | "short_vol" | "neutral" | "insufficient";
+  top_share: number;
+  buy_call_prem_usd: number;
+  sell_call_prem_usd: number;
+  buy_put_prem_usd: number;
+  sell_put_prem_usd: number;
+  structures: BlockStructure[];
+};
+
+const signedNum = (v: number, digits = 1) => `${v > 0 ? "+" : ""}${fmtNum(v, digits)}`;
+
+const BIAS_TAG: Record<BlockFlow["bias"], { text: string; color: string }> = {
+  bullish: { text: "偏多", color: "green" },
+  bearish: { text: "偏空", color: "red" },
+  neutral: { text: "中性", color: "gray" },
+  insufficient: { text: "样本不足", color: "gray" },
+};
+
+const VOL_TAG: Record<BlockFlow["vol_bias"], { text: string; color: string }> = {
+  long_vol: { text: "买波动", color: "orange" },
+  short_vol: { text: "卖波动", color: "arcoblue" },
+  neutral: { text: "中性", color: "gray" },
+  insufficient: { text: "样本不足", color: "gray" },
 };
 
 type CryptoRadar = {
@@ -60,6 +109,8 @@ type CryptoRadar = {
   dvol_max_90: number;
   dvol_cheap: boolean;
   dvol_series: Array<{ ts: number; value: number }>;
+  rv_7d: number;
+  rv_30d: number;
   squeeze_4h?: {
     symbol: string;
     last_close_time: number;
@@ -84,6 +135,7 @@ type CryptoRadar = {
   skew_25_front: number;
   skew_25_back: number;
   large_trades: BlockTrade[];
+  block_flow: BlockFlow | null;
   signals: string[];
 };
 
@@ -370,7 +422,84 @@ export default function CryptoOptionsPage() {
     },
   ];
 
+  const structCols = [
+    {
+      title: "时间",
+      width: 58,
+      render: (_: any, r: BlockStructure) => (
+        <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+          {new Date(r.timestamp_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}
+        </span>
+      ),
+    },
+    {
+      title: "结构",
+      render: (_: any, r: BlockStructure) => (
+        <Tag size="small" color={r.hedged ? "gray" : r.net_delta_coin > 0 ? "green" : r.net_delta_coin < 0 ? "red" : "gray"}>
+          {r.label}
+        </Tag>
+      ),
+    },
+    {
+      title: "腿",
+      render: (_: any, r: BlockStructure) => (
+        <div className="cm-number--mono" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
+          {r.legs.map((l, i) => (
+            <div key={i}>{l}</div>
+          ))}
+        </div>
+      ),
+    },
+    {
+      title: "成交额",
+      width: 82,
+      render: (_: any, r: BlockStructure) => (
+        <span className="cm-number--mono" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>{fmtUsdUnsigned(r.premium_usd)}</span>
+      ),
+    },
+    {
+      title: "Delta",
+      width: 72,
+      render: (_: any, r: BlockStructure) => (
+        <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+          {r.hedged ? "—" : signedNum(r.net_delta_coin)}
+        </span>
+      ),
+    },
+    {
+      title: "Gamma",
+      width: 72,
+      render: (_: any, r: BlockStructure) => (
+        <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>{signedNum(r.net_gamma_coin, 2)}</span>
+      ),
+    },
+    {
+      title: "Theta",
+      width: 80,
+      render: (_: any, r: BlockStructure) => (
+        <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>{fmtUsdCompact(r.net_theta_usd)}</span>
+      ),
+    },
+    {
+      title: "Vega",
+      width: 80,
+      render: (_: any, r: BlockStructure) => (
+        <span className="cm-number--mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>{fmtUsdCompact(r.net_vega_usd)}</span>
+      ),
+    },
+  ];
+
   const sq = data?.squeeze_4h;
+  const maxPainDist = data && data.max_pain > 0 && data.spot_price > 0 ? (data.max_pain / data.spot_price - 1) * 100 : null;
+  const ivRvRows =
+    data && data.rv_30d > 0 && data.rv_7d > 0
+      ? [
+          { label: "近端 IV vs 近 7 天实际", iv: data.front_iv, rv: data.rv_7d },
+          { label: "DVOL vs 近 30 天实际", iv: data.dvol_current, rv: data.rv_30d },
+        ]
+      : [];
+  const moveRows = (data?.term_structure || []).filter((t) => t.dte >= 0.5 && t.dte <= 120 && t.move_pct > 0);
+  const flow = data?.block_flow;
   const termSpread = (data?.front_iv ?? 0) - (data?.back_iv ?? 0);
 
   return (
@@ -434,7 +563,14 @@ export default function CryptoOptionsPage() {
                   <span>Gamma Flip: <b>{fmtPrice(data.gamma_flip)}</b></span>
                   <span>Put Wall: <b style={{ color: "var(--cm-danger)" }}>{fmtPrice(data.put_wall)}</b></span>
                   <span>Call Wall: <b style={{ color: "var(--cm-success)" }}>{fmtPrice(data.call_wall)}</b></span>
-                  <span>Max Pain ({(data.max_pain_expiry || "").slice(5) || "—"}): <b>{fmtPrice(data.max_pain)}</b></span>
+                  <span>
+                    Max Pain ({(data.max_pain_expiry || "").slice(5) || "—"}): <b>{fmtPrice(data.max_pain)}</b>
+                    {maxPainDist != null && (
+                      <span className="cm-muted">
+                        {" "}（距现价 {maxPainDist > 0 ? "+" : ""}{fmtNum(maxPainDist, 0)}%{Math.abs(maxPainDist) > 15 ? "，太远，参考意义弱" : ""}）
+                      </span>
+                    )}
+                  </span>
                 </div>
               </div>
 
@@ -470,6 +606,17 @@ export default function CryptoOptionsPage() {
                     </b>
                   </span>
                   <span>BB/KC 比值: <b>{fmtNum(sq?.squeeze_ratio, 2)}</b></span>
+                  {ivRvRows.map((row) => {
+                    const gap = row.iv - row.rv;
+                    return (
+                      <span key={row.label}>
+                        {row.label}: <b>{fmtNum(row.iv, 1)}%</b> / <b>{fmtNum(row.rv, 1)}%</b>{" "}
+                        <b style={{ color: gap > 5 ? "var(--cm-warning)" : gap < -5 ? "var(--cm-success)" : undefined }}>
+                          {gap > 5 ? `期权贵 ${fmtNum(gap, 0)} 点` : gap < -5 ? `期权便宜 ${fmtNum(-gap, 0)} 点` : "接近"}
+                        </b>
+                      </span>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -520,6 +667,105 @@ export default function CryptoOptionsPage() {
                 <EChart option={termChartOption} height={380} />
               </div>
             </div>
+
+            {moveRows.length > 0 && (
+              <div className="cm-card" style={{ padding: 14 }}>
+                <Title heading={6} style={{ margin: "0 0 4px" }}>
+                  各到期日预期波动范围（按 ATM IV 估算的 ±1σ）
+                </Title>
+                <Text className="cm-muted" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
+                  市场定价大约 68% 的概率在到期时落在这个区间内（近似值，未考虑 Skew）。选行权价时可以看看自己的价差在区间里面还是外面。
+                </Text>
+                <Table
+                  size="small"
+                  rowKey="expiry"
+                  pagination={false}
+                  data={moveRows}
+                  scroll={{ x: "max-content" }}
+                  columns={[
+                    { title: "到期日", dataIndex: "expiry" },
+                    { title: "剩余天数", render: (_: any, r: TermPoint) => fmtNum(r.dte, 1) },
+                    { title: "ATM IV", render: (_: any, r: TermPoint) => `${fmtNum(r.atm_iv, 1)}%` },
+                    { title: "±1σ", render: (_: any, r: TermPoint) => `±${fmtNum(r.move_pct, 1)}%` },
+                    {
+                      title: "区间",
+                      render: (_: any, r: TermPoint) => (
+                        <span className="cm-number--mono">
+                          ${Math.round(data.spot_price * (1 - r.move_pct / 100)).toLocaleString("en-US")} ~ $
+                          {Math.round(data.spot_price * (1 + r.move_pct / 100)).toLocaleString("en-US")}
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
+              </div>
+            )}
+
+            {flow && (
+              <div className="cm-card" style={{ padding: 14 }}>
+                <Title heading={6} style={{ margin: "0 0 8px" }}>
+                  大宗在押什么方向（Deribit 近 {flow.window_hours}h 大宗）
+                </Title>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "baseline", marginBottom: 8 }}>
+                  <span>
+                    方向 <Tag color={BIAS_TAG[flow.bias].color}>{BIAS_TAG[flow.bias].text}</Tag>
+                  </span>
+                  <span>
+                    波动 <Tag color={VOL_TAG[flow.vol_bias].color}>{VOL_TAG[flow.vol_bias].text}</Tag>
+                  </span>
+                  <span className="cm-number--mono" style={{ fontSize: 12 }}>
+                    买 Call {fmtUsdUnsigned(flow.buy_call_prem_usd)} · 卖 Call {fmtUsdUnsigned(flow.sell_call_prem_usd)} · 买 Put{" "}
+                    {fmtUsdUnsigned(flow.buy_put_prem_usd)} · 卖 Put {fmtUsdUnsigned(flow.sell_put_prem_usd)}
+                  </span>
+                </div>
+                <div className="cm-kpiGrid4" style={{ marginBottom: 8 }}>
+                  {[
+                    {
+                      name: "净 Delta",
+                      value: `${signedNum(flow.net_delta_coin)} ${data.currency}`,
+                      sub: `≈${fmtUsdCompact(flow.net_delta_usd)}，正 = 押涨，负 = 押跌`,
+                    },
+                    {
+                      name: "净 Gamma",
+                      value: `${signedNum(flow.net_gamma_coin, 2)} ${data.currency} / 1%`,
+                      sub: "价格每动 1%，Delta 变多少；正 = 盼大行情",
+                    },
+                    {
+                      name: "净 Theta",
+                      value: `${fmtUsdCompact(flow.net_theta_usd)} / 天`,
+                      sub: "每过一天赚/亏的时间价值；负 = 在付租金",
+                    },
+                    {
+                      name: "净 Vega",
+                      value: `${fmtUsdCompact(flow.net_vega_usd)} / 1 vol`,
+                      sub: "IV 每涨 1 点赚/亏多少；正 = 押波动变大",
+                    },
+                  ].map((g) => (
+                    <div key={g.name} className="cm-card" style={{ padding: "8px 10px" }}>
+                      <div className="cm-muted" style={{ fontSize: 12 }}>{g.name}</div>
+                      <div className="cm-number--mono" style={{ fontSize: 16, fontWeight: 700 }}>{g.value}</div>
+                      <div className="cm-muted" style={{ fontSize: 11 }}>{g.sub}</div>
+                    </div>
+                  ))}
+                </div>
+                <Text className="cm-muted" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
+                  方向按 {flow.block_count} 笔大宗判断（另有 {flow.hedged_count} 笔带永续对冲，只算进波动和权利金），最大一笔占{" "}
+                  <b style={{ color: flow.top_share > 0.5 ? "var(--cm-warning)" : undefined }}>
+                    {fmtNum(flow.top_share * 100, 0)}%{flow.top_share > 0.5 ? "（结论主要由这一笔决定）" : ""}
+                  </b>{" "}
+                  的 Delta。希腊字母按成交那一刻的价格和 IV 计算，带永续对冲的只缺 Delta（永续没有 Gamma/Theta/Vega）。
+                  买/卖按发起方推断（实测约 8 成大宗的成交价印证这一点，Deribit 未明确说明），看不出是开仓还是平仓（卖 Call 也可能是多头止盈），只作参考，未经回测。
+                </Text>
+                <Table
+                  size="small"
+                  rowKey="block_id"
+                  columns={structCols as any}
+                  data={flow.structures || []}
+                  pagination={false}
+                  scroll={{ x: "max-content" }}
+                />
+              </div>
+            )}
 
             <div className="cm-grid2">
               <div className="cm-card" style={{ padding: 14 }}>

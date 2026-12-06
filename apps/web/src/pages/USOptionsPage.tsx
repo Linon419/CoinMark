@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Message, Modal, Radio, Space, Spin, Switch, Table, Tag, Typography } from "@arco-design/web-react";
+import { Button, Input, Message, Modal, Radio, Space, Spin, Table, Tag, Typography } from "@arco-design/web-react";
 import type * as echarts from "echarts";
 import EChart from "../components/EChart";
 import { API_BASE, fetchJson, fmtNum, fmtPrice, fmtUsdCompact, fmtUsdUnsigned, isAbortError } from "../utils/http";
@@ -14,6 +14,8 @@ type USTickerSummary = {
   change_pct: number;
   iv30: number;
   iv30_change: number;
+  rv_10d: number;
+  rv_21d: number;
   total_net_gex: number;
   gex_regime: "positive" | "negative" | "";
   gamma_flip: number | null;
@@ -47,12 +49,22 @@ type USOptionContract = {
   premium_usd: number;
   iv: number;
   delta: number;
+  prem_share: number;
+  side?: "buy" | "sell" | "mid";
 };
 
 type USTickerDetail = USTickerSummary & {
   strike_gex: Array<{ strike: number; call_gex: number; put_gex: number; net_gex: number; call_oi: number; put_oi: number }>;
-  term_structure: Array<{ expiry: string; dte: number; atm_iv: number; skew_25: number }>;
+  term_structure: TermPoint[];
   uoa_contracts: USOptionContract[];
+};
+
+type TermPoint = { expiry: string; dte: number; atm_iv: number; skew_25: number; move_pct: number };
+
+const SIDE_LABEL: Record<string, { text: string; color: string }> = {
+  buy: { text: "偏买", color: "green" },
+  sell: { text: "偏卖", color: "red" },
+  mid: { text: "中间", color: "gray" },
 };
 
 type USScanPayload = {
@@ -74,7 +86,6 @@ export default function USOptionsPage() {
   const [savingWatchlist, setSavingWatchlist] = useState(false);
   const [watchlistText, setWatchlistText] = useState("");
   const [quickAdd, setQuickAdd] = useState("");
-  const [hideDeepITM, setHideDeepITM] = useState(true);
 
   const detailAbortRef = useRef<AbortController | null>(null);
   const timersRef = useRef<number[]>([]);
@@ -187,7 +198,7 @@ export default function USOptionsPage() {
     const list = scan?.items || [];
     if (filter === "neg_gex") return list.filter((x) => x.gex_regime === "negative");
     if (filter === "inverted") return list.filter((x) => x.term_inverted);
-    if (filter === "uoa") return list.filter((x) => (x.top_uoa_prem_usd || 0) >= 500000 || (x.uoa_count || 0) >= 5);
+    if (filter === "uoa") return list.filter((x) => (x.signals || []).includes("UOA集中"));
     return list;
   }, [scan, filter]);
 
@@ -513,6 +524,12 @@ export default function USOptionsPage() {
         </span>
       ),
     },
+    {
+      title: "方向(推断)",
+      width: 85,
+      render: (_: any, r: USOptionContract) =>
+        r.side && SIDE_LABEL[r.side] ? <Tag size="small" color={SIDE_LABEL[r.side].color}>{SIDE_LABEL[r.side].text}</Tag> : <Text className="cm-muted">—</Text>,
+    },
     { title: "IV", width: 70, render: (_: any, r: USOptionContract) => `${fmtNum(r.iv, 1)}%` },
     { title: "Delta", width: 70, render: (_: any, r: USOptionContract) => fmtNum(r.delta, 2) },
     {
@@ -524,13 +541,27 @@ export default function USOptionsPage() {
         </span>
       ),
     },
+    {
+      title: "占全天",
+      width: 75,
+      render: (_: any, r: USOptionContract) => (
+        <span className="cm-number--mono" style={{ color: (r.prem_share || 0) >= 2 ? "var(--cm-warning)" : undefined }}>
+          {fmtNum(r.prem_share, 1)}%
+        </span>
+      ),
+    },
   ];
 
-  const displayedUOA = useMemo(() => {
-    const list = detail?.uoa_contracts || [];
-    if (!hideDeepITM) return list;
-    return list.filter((c) => Math.abs(c.delta || 0) <= 0.85);
-  }, [detail, hideDeepITM]);
+  const maxPainDist = detail && detail.max_pain > 0 && detail.spot_price > 0 ? (detail.max_pain / detail.spot_price - 1) * 100 : null;
+  const ivRvRows =
+    detail && detail.rv_10d > 0 && detail.rv_21d > 0
+      ? [
+          { label: "近端 IV vs 近 10 日实际", iv: detail.front_iv, rv: detail.rv_10d },
+          { label: "IV30 vs 近 21 日实际", iv: detail.iv30, rv: detail.rv_21d },
+        ]
+      : [];
+  const moveRows = (detail?.term_structure || []).filter((t) => t.dte >= 0.5 && t.dte <= 120 && t.move_pct > 0);
+  const dataAsOf = scan?.items.find((x) => x.last_trade_time)?.last_trade_time || "";
 
   return (
     <div className="cm-page">
@@ -577,7 +608,7 @@ export default function USOptionsPage() {
             <Radio value="uoa">高异动 UOA</Radio>
           </Radio.Group>
           <Text className="cm-muted" style={{ fontSize: 12 }}>
-            数据源：CBOE 延迟全链（含实时希腊字母，无需 API Key）
+            数据源：CBOE 延迟 15 分钟全链{dataAsOf ? ` · 数据截至美东 ${dataAsOf.replace("T", " ").slice(0, 16)}` : ""}（休市时每小时扫一次）
           </Text>
         </div>
         <Table
@@ -614,11 +645,38 @@ export default function USOptionsPage() {
               <span>Gamma Flip: <b>{detail.gamma_flip ? `$${fmtNum(detail.gamma_flip, 2)}` : "—"}</b></span>
               <span>Put Wall: <b style={{ color: "var(--cm-danger)" }}>{fmtPrice(detail.put_wall, 1)}</b></span>
               <span>Call Wall: <b style={{ color: "var(--cm-success)" }}>{fmtPrice(detail.call_wall, 1)}</b></span>
-              <span>Max Pain ({(detail.max_pain_expiry || "").slice(5) || "—"}): <b>{fmtPrice(detail.max_pain, 1)}</b></span>
+              <span>
+                Max Pain ({(detail.max_pain_expiry || "").slice(5) || "—"}): <b>{fmtPrice(detail.max_pain, 1)}</b>
+                {maxPainDist != null && (
+                  <span className="cm-muted">
+                    {" "}（距现价 {maxPainDist > 0 ? "+" : ""}{fmtNum(maxPainDist, 0)}%{Math.abs(maxPainDist) > 15 ? "，太远，参考意义弱" : ""}）
+                  </span>
+                )}
+              </span>
               <Button size="mini" style={{ marginLeft: "auto" }} onClick={() => loadDetail(detail.symbol, true)}>
                 刷新 {detail.symbol}
               </Button>
             </div>
+
+            {ivRvRows.length > 0 && (
+              <div className="cm-card" style={{ padding: 14, display: "flex", flexWrap: "wrap", gap: 18, alignItems: "center" }}>
+                <Text bold>期权贵不贵（隐含波动率 ÷ 实际波动率）</Text>
+                {ivRvRows.map((row) => {
+                  const ratio = row.rv > 0 ? row.iv / row.rv : 0;
+                  return (
+                    <span key={row.label}>
+                      {row.label}: <b>{fmtNum(row.iv, 1)}%</b> / <b>{fmtNum(row.rv, 1)}%</b>{" "}
+                      <b style={{ color: ratio >= 1.25 ? "var(--cm-warning)" : ratio <= 0.8 ? "var(--cm-success)" : undefined }}>
+                        {ratio >= 1.25 ? `期权贵（${fmtNum(ratio, 2)} 倍）` : ratio <= 0.8 ? `期权便宜（${fmtNum(ratio, 2)} 倍）` : `接近（${fmtNum(ratio, 2)} 倍）`}
+                      </b>
+                    </span>
+                  );
+                })}
+                <Text className="cm-muted" style={{ fontSize: 12 }}>
+                  比值 ≥1.25 = 市场预期的波动明显大于最近实际走出来的，买方吃亏；≤0.8 反过来。
+                </Text>
+              </div>
+            )}
 
             <div className="cm-grid2">
               <div className="cm-card" style={{ padding: 14 }}>
@@ -635,21 +693,50 @@ export default function USOptionsPage() {
               </div>
             </div>
 
-            <div className="cm-card" style={{ padding: 14 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, flexWrap: "wrap", gap: 8 }}>
-                <Title heading={6} style={{ margin: 0 }}>
-                  {detail.symbol} 异动期权合约榜（UOA：Vol/OI 爆发 + 高权利金）
+            {moveRows.length > 0 && (
+              <div className="cm-card" style={{ padding: 14 }}>
+                <Title heading={6} style={{ margin: "0 0 4px" }}>
+                  {detail.symbol} 各到期日预期波动范围（按 ATM IV 估算的 ±1σ）
                 </Title>
-                <Space size={8}>
-                  <Switch size="small" checked={hideDeepITM} onChange={setHideDeepITM} />
-                  <Text className="cm-muted" style={{ fontSize: 12 }}>过滤深度实值 (|Δ|&gt;0.85)</Text>
-                </Space>
+                <Text className="cm-muted" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
+                  市场定价大约 68% 的概率在到期时落在这个区间内（近似值，未考虑 Skew 和财报跳空）。
+                </Text>
+                <Table
+                  size="small"
+                  rowKey="expiry"
+                  pagination={{ pageSize: 8 }}
+                  data={moveRows}
+                  scroll={{ x: "max-content" }}
+                  columns={[
+                    { title: "到期日", dataIndex: "expiry" },
+                    { title: "剩余天数", render: (_: any, r: TermPoint) => fmtNum(r.dte, 1) },
+                    { title: "ATM IV", render: (_: any, r: TermPoint) => `${fmtNum(r.atm_iv, 1)}%` },
+                    { title: "±1σ", render: (_: any, r: TermPoint) => `±${fmtNum(r.move_pct, 1)}%` },
+                    {
+                      title: "区间",
+                      render: (_: any, r: TermPoint) => (
+                        <span className="cm-number--mono">
+                          ${fmtNum(detail.spot_price * (1 - r.move_pct / 100), 2)} ~ ${fmtNum(detail.spot_price * (1 + r.move_pct / 100), 2)}
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
               </div>
+            )}
+
+            <div className="cm-card" style={{ padding: 14 }}>
+              <Title heading={6} style={{ margin: "0 0 4px" }}>
+                {detail.symbol} 异动期权合约榜（UOA：Vol/OI 爆发 + 高权利金）
+              </Title>
+              <Text className="cm-muted" style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
+                只看 |Δ| 0.15–0.70、剩余 ≥3 天的合约（排除深度实值的替代持股/分红单和彩票单）。方向按最后一笔成交在买卖价里的位置推断，仅供参考。
+              </Text>
               <Table
                 size="small"
                 rowKey="option"
                 columns={uoaCols as any}
-                data={displayedUOA}
+                data={detail.uoa_contracts || []}
                 pagination={{ pageSize: 10 }}
                 scroll={{ x: "max-content" }}
               />

@@ -20,6 +20,7 @@ type TermStructurePoint struct {
 	DTE    float64 `json:"dte"`
 	ATMIV  float64 `json:"atm_iv"` // percentage e.g. 65.4
 	Skew25 float64 `json:"skew_25"` // 25D Put IV - 25D Call IV (percentage points)
+	MovePct float64 `json:"move_pct"` // 1-sigma expected move to expiry, % of spot (ATM IV * sqrt(DTE/365))
 	CallOI float64 `json:"call_oi"`
 	PutOI  float64 `json:"put_oi"`
 }
@@ -83,6 +84,8 @@ type CryptoOptionsRadar struct {
 	DVOLCheap        bool                 `json:"dvol_cheap"`
 	DVOLSeries       []DVOLPoint          `json:"dvol_series"`
 	Squeeze4H        Squeeze4HStatus      `json:"squeeze_4h"`
+	RV7D             float64              `json:"rv_7d"`  // realized vol from 4H closes, annualized %
+	RV30D            float64              `json:"rv_30d"` // compare with DVOL (30-day implied vol)
 	SweetSpot        bool                 `json:"sweet_spot"`
 	TermStructure    []TermStructurePoint `json:"term_structure"`
 	FrontIV          float64              `json:"front_iv"`
@@ -91,6 +94,7 @@ type CryptoOptionsRadar struct {
 	Skew25Front      float64              `json:"skew_25_front"`
 	Skew25Back       float64              `json:"skew_25_back"`
 	LargeTrades      []CryptoBlockTrade   `json:"large_trades"`
+	BlockFlow        *BlockFlowSummary    `json:"block_flow"`
 	Signals          []string             `json:"signals"`
 }
 
@@ -100,12 +104,21 @@ type CryptoOptionsService struct {
 	cache   map[string]*CryptoOptionsRadar
 	sf      singleflight.Group
 	onAlert func(ctx context.Context, radar *CryptoOptionsRadar)
+
+	flowMu     sync.Mutex
+	flowLegs   map[string]map[string]blockLeg // currency -> trade id -> leg
+	flowLastTs map[string]int64
+	flowSince  map[string]int64 // where the backfilled data starts, if short of the full window
 }
 
 func NewCryptoOptionsService() *CryptoOptionsService {
 	return &CryptoOptionsService{
 		client: newHTTPClient(25 * time.Second),
 		cache:  make(map[string]*CryptoOptionsRadar),
+
+		flowLegs:   make(map[string]map[string]blockLeg),
+		flowLastTs: make(map[string]int64),
+		flowSince:  make(map[string]int64),
 	}
 }
 
@@ -236,10 +249,12 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 		dvolMin     float64
 		dvolMax     float64
 		squeeze4H   Squeeze4HStatus
+		candles4H   []squeezeCandle
 		largeTrades []CryptoBlockTrade
+		blockFlow   *BlockFlowSummary
 	)
 
-	wg.Add(5)
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		u := fmt.Sprintf("https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=%s&kind=option", currency)
@@ -257,11 +272,15 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 	}()
 	go func() {
 		defer wg.Done()
-		squeeze4H = s.fetch4HSqueeze(ctx, currency+"USDT")
+		squeeze4H, candles4H = s.fetch4HSqueeze(ctx, currency+"USDT")
 	}()
 	go func() {
 		defer wg.Done()
 		largeTrades = s.fetchLargeOptionTrades(ctx, currency)
+	}()
+	go func() {
+		defer wg.Done()
+		blockFlow = s.updateBlockFlow(ctx, currency, now)
 	}()
 	wg.Wait()
 
@@ -414,16 +433,17 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 		}
 	}
 
-	// Put Wall & Call Wall over wide [0.5*spot, 1.5*spot] range; also track nearest OTM Put Wall below spot
+	// Put Wall is the biggest put GEX at or below spot (support), Call Wall the biggest call GEX
+	// at or above spot (resistance). In-the-money strikes are big only because of old positioning.
 	var putWall, callWall, maxPutWallMag, maxCallWallMag float64
 	var maxAbsGEX float64
 	for _, st := range strikeMap {
 		if st.Strike >= spot*0.50 && st.Strike <= spot*1.50 {
-			if math.Abs(st.PutGEX) > maxPutWallMag {
+			if st.Strike <= spot && math.Abs(st.PutGEX) > maxPutWallMag {
 				maxPutWallMag = math.Abs(st.PutGEX)
 				putWall = st.Strike
 			}
-			if st.CallGEX > maxCallWallMag {
+			if st.Strike >= spot && st.CallGEX > maxCallWallMag {
 				maxCallWallMag = st.CallGEX
 				callWall = st.Strike
 			}
@@ -462,6 +482,7 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 			DTE:    math.Round(eb.dte*10) / 10,
 			ATMIV:  math.Round(eb.atmIV*100) / 100,
 			Skew25: skew,
+			MovePct: math.Round(eb.atmIV*math.Sqrt(math.Max(eb.dte, 0)/365)*100) / 100,
 			CallOI: math.Round(eb.callOI*10) / 10,
 			PutOI:  math.Round(eb.putOI*10) / 10,
 		})
@@ -574,6 +595,8 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 		DVOLCheap:        dvolCheap,
 		DVOLSeries:       dvolSeries,
 		Squeeze4H:        squeeze4H,
+		RV7D:             realizedVol4H(candles4H, 7*6),
+		RV30D:            realizedVol4H(candles4H, 30*6),
 		SweetSpot:        sweetSpot,
 		TermStructure:    termList,
 		FrontIV:          frontIV,
@@ -582,6 +605,7 @@ func (s *CryptoOptionsService) FetchRadar(ctx context.Context, currency string) 
 		Skew25Front:      skewFront,
 		Skew25Back:       skewBack,
 		LargeTrades:      largeTrades,
+		BlockFlow:        blockFlow,
 		Signals:          signals,
 	}, nil
 }
@@ -787,12 +811,12 @@ func evaluate4HSqueeze(symbol string, candles []squeezeCandle) Squeeze4HStatus {
 	}
 }
 
-func (s *CryptoOptionsService) fetch4HSqueeze(ctx context.Context, symbol string) Squeeze4HStatus {
+func (s *CryptoOptionsService) fetch4HSqueeze(ctx context.Context, symbol string) (Squeeze4HStatus, []squeezeCandle) {
 	out := Squeeze4HStatus{Symbol: symbol, Level: "normal", Fire: "none", FireAgoBars: -1}
 	u := fmt.Sprintf("https://fapi.binance.com/fapi/v1/klines?symbol=%s&interval=4h&limit=200", symbol)
 	var raw [][]any
 	if err := fetchJSON(ctx, s.client, http.MethodGet, u, nil, nil, &raw); err != nil || len(raw) < 30 {
-		return out
+		return out, nil
 	}
 
 	parseF := func(v any) float64 {
@@ -818,7 +842,39 @@ func (s *CryptoOptionsService) fetch4HSqueeze(ctx context.Context, symbol string
 			close:     parseF(r[4]),
 		})
 	}
-	return evaluate4HSqueeze(symbol, candles)
+	return evaluate4HSqueeze(symbol, candles), candles
+}
+
+// realizedVol4H returns annualized realized volatility (%) over the last `bars` closed 4H
+// candles (the last candle is still forming and is skipped). Crypto trades 24/7: 6 bars a day.
+func realizedVol4H(candles []squeezeCandle, bars int) float64 {
+	if len(candles) < 3 {
+		return 0
+	}
+	closed := candles[:len(candles)-1]
+	if len(closed) > bars+1 {
+		closed = closed[len(closed)-bars-1:]
+	}
+	var rets []float64
+	for i := 1; i < len(closed); i++ {
+		if closed[i-1].close > 0 && closed[i].close > 0 {
+			rets = append(rets, math.Log(closed[i].close/closed[i-1].close))
+		}
+	}
+	if len(rets) < 2 {
+		return 0
+	}
+	var mean float64
+	for _, r := range rets {
+		mean += r
+	}
+	mean /= float64(len(rets))
+	var v float64
+	for _, r := range rets {
+		v += (r - mean) * (r - mean)
+	}
+	std := math.Sqrt(v / float64(len(rets)-1))
+	return math.Round(std*math.Sqrt(6*365)*100*100) / 100
 }
 
 func (s *CryptoOptionsService) fetchLargeOptionTrades(ctx context.Context, currency string) []CryptoBlockTrade {

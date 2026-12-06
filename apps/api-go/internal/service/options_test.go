@@ -146,3 +146,48 @@ func TestEvaluate4HSqueezeReleaseDisarms(t *testing.T) {
 		t.Fatalf("expected fizzled release not to produce stale fire, got fire=%s", st.Fire)
 	}
 }
+
+func TestRealizedVol4H(t *testing.T) {
+	// Closes alternate 100 -> 101 -> 100 ...: each 4H log return is +/-ln(1.01).
+	var candles []squeezeCandle
+	for i := 0; i < 50; i++ {
+		c := 100.0
+		if i%2 == 1 {
+			c = 101
+		}
+		candles = append(candles, squeezeCandle{close: c})
+	}
+	got := realizedVol4H(candles, 42)
+	// 42 returns of +/-r with mean ~0: sample std = r*sqrt(42/41); annualize by sqrt(6*365).
+	r := math.Log(1.01)
+	want := r * math.Sqrt(42.0/41.0) * math.Sqrt(6*365) * 100
+	if math.Abs(got-want) > 0.05 {
+		t.Fatalf("rv %.2f, want %.2f", got, want)
+	}
+	flat := []squeezeCandle{{close: 100}, {close: 100}, {close: 100}, {close: 100}}
+	if v := realizedVol4H(flat, 42); v != 0 {
+		t.Fatalf("flat prices rv %.2f, want 0", v)
+	}
+}
+
+func TestTermInversionChangedOnlyOnFlip(t *testing.T) {
+	state := map[string]bool{}
+	steps := []struct {
+		inverted bool
+		want     bool
+	}{
+		{true, false}, // first observation: baseline only
+		{true, false}, // still inverted: no repeat alert
+		{false, true}, // recovered
+		{false, false},
+		{true, true}, // inverted again
+	}
+	for i, s := range steps {
+		if got := termInversionChanged(state, "BTC", s.inverted); got != s.want {
+			t.Fatalf("step %d: changed=%v, want %v", i, got, s.want)
+		}
+	}
+	if termInversionChanged(state, "ETH", true) {
+		t.Fatal("ETH baseline must not alert")
+	}
+}
