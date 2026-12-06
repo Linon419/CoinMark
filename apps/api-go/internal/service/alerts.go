@@ -79,15 +79,26 @@ func (a *AlertService) IsConfigured() bool {
 }
 
 func (a *AlertService) GetPrefs(ctx context.Context) AlertPrefs {
-	prefs := defaultAlertPrefs(a.tgEnabled)
-	var saved AlertPrefs
-	if ok, err := GetSettingJSON(ctx, a.store, "alert_prefs", &saved); err == nil && ok {
-		if saved.USUOAMinPremiumUSD <= 0 {
-			saved.USUOAMinPremiumUSD = 1000000
-		}
-		return saved
-	}
+	prefs, _ := a.loadPrefs(ctx)
 	return prefs
+}
+
+// loadPrefs returns defaults only when nothing is saved yet. On a read or decode error it still
+// returns defaults for display, plus the error, so senders can stay silent instead of treating
+// every switch as on.
+func (a *AlertService) loadPrefs(ctx context.Context) (AlertPrefs, error) {
+	var saved AlertPrefs
+	ok, err := GetSettingJSON(ctx, a.store, "alert_prefs", &saved)
+	if err != nil {
+		return defaultAlertPrefs(a.tgEnabled), err
+	}
+	if !ok {
+		return defaultAlertPrefs(a.tgEnabled), nil
+	}
+	if saved.USUOAMinPremiumUSD <= 0 {
+		saved.USUOAMinPremiumUSD = 1000000
+	}
+	return saved, nil
 }
 
 func (a *AlertService) SetPrefs(ctx context.Context, prefs AlertPrefs) (AlertPrefs, error) {
@@ -173,7 +184,11 @@ func (a *AlertService) SendRaw(ctx context.Context, text string) error {
 
 // Emit checks preferences + atomic in-flight & cooldown dedupe, sends via Telegram, and logs to SQLite.
 func (a *AlertService) Emit(ctx context.Context, dedupeKey, category, title, body string, cooldown time.Duration) {
-	prefs := a.GetPrefs(ctx)
+	prefs, err := a.loadPrefs(ctx)
+	if err != nil {
+		log.Printf("alert skipped (%s): cannot read alert prefs: %v", dedupeKey, err)
+		return
+	}
 	if !prefs.Enabled {
 		return
 	}
@@ -331,19 +346,68 @@ func (a *AlertService) NotifyUSDetail(ctx context.Context, d *USTickerDetail) {
 	if len(d.UOAContracts) > 0 && d.UOAContracts[0].PremiumUSD >= prefs.USUOAMinPremiumUSD &&
 		d.UOAContracts[0].PremShare >= usUOAConcMinSharePct {
 		top := d.UOAContracts[0]
-		side := map[string]string{"buy": "偏主动买", "sell": "偏主动卖", "mid": "中间价成交"}[top.Side]
-		if side == "" {
-			side = "方向未知"
-		}
-		title := fmt.Sprintf("美股期权大额异动 · %s %s %.0f%s", d.Symbol, top.Expiry, top.Strike, top.Type)
-		body := fmt.Sprintf("成交 %.0f 张 / OI %.0f (%.1fx) | 预估权利金 $%.0f万（占全天 %.1f%%，%s·推断）\n现价：$%.2f (%+.2f%%) | IV30：%.1f%% | GEX：%s",
-			top.Volume, top.OpenInterest, top.VolOIRatio, top.PremiumUSD/1e4, top.PremShare, side,
-			d.SpotPrice, d.ChangePct, d.IV30, d.GEXRegime)
+		title, body := formatUSUOAAlert(d, top)
 		// Key on the trading session, not the calendar day: the delayed chain keeps showing Friday's
 		// tape all weekend, and the cooldown must outlast that.
 		dedupe := fmt.Sprintf("us:uoa:%s:%s:%s", d.Symbol, top.Option, usSessionDate(d.LastTradeTime, time.Now()))
 		a.Emit(ctx, dedupe, "us_options", title, body, 7*24*time.Hour)
 	}
+}
+
+// formatUSUOAAlert lays out a UOA push as short labelled lines. It stays plain text because the
+// same title and body are stored in alert_logs and shown in the web drawer.
+func formatUSUOAAlert(d *USTickerDetail, top USOptionContract) (title, body string) {
+	title = fmt.Sprintf("美股期权大额异动 · %s %s %.0f%s", d.Symbol, top.Expiry, top.Strike, top.Type)
+
+	kind, icon := "Call", "🟢"
+	if top.Type == "P" {
+		kind, icon = "Put", "🔴"
+	}
+	side := map[string]string{"buy": "偏主动买", "sell": "偏主动卖", "mid": "中间价成交"}[top.Side]
+	if side == "" {
+		side = "方向未知"
+	}
+	// What the inferred side usually means; only for a clear buy or sell.
+	meaning := map[string]string{
+		"buyC": "买 Call，偏看涨", "sellC": "卖 Call，偏看不涨",
+		"buyP": "买 Put，偏看跌/对冲", "sellP": "卖 Put，偏看不跌",
+	}[top.Side+top.Type]
+	if meaning != "" {
+		side += " → " + meaning
+	}
+	gex := "正 Gamma（波动易被压住）"
+	if d.GEXRegime == "negative" {
+		gex = "负 Gamma（波动易被放大）"
+	}
+
+	lines := []string{
+		fmt.Sprintf("%s %s %s · 行权价 $%s · 剩 %.0f 天", icon, d.Symbol, kind, trimFloat(top.Strike), top.DTE),
+		"",
+		fmt.Sprintf("💰 权利金 ≈ $%.0f万（占全天 %.1f%%）", top.PremiumUSD/1e4, top.PremShare),
+		fmt.Sprintf("📊 成交 %s 张 / OI %s → %.1f 倍", commaInt(top.Volume), commaInt(top.OpenInterest), top.VolOIRatio),
+		fmt.Sprintf("🧭 %s（推断）", side),
+		"",
+		fmt.Sprintf("📈 现价 $%.2f（%+.2f%%）", d.SpotPrice, d.ChangePct),
+		fmt.Sprintf("🌡 IV30 %.1f%% · %s", d.IV30, gex),
+	}
+	return title, strings.Join(lines, "\n")
+}
+
+func trimFloat(v float64) string {
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", v), "0"), ".")
+}
+
+func commaInt(v float64) string {
+	s := fmt.Sprintf("%.0f", v)
+	neg := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	if neg {
+		s = "-" + s
+	}
+	return s
 }
 
 func absFloat(v float64) float64 {
