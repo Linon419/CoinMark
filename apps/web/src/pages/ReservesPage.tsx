@@ -303,7 +303,7 @@ export default function ReservesPage() {
             交易所存量监控（币安 & Hyperliquid）
           </Title>
           <Text className="cm-muted" style={{ fontSize: 12 }}>
-            风险资产（BTC/ETH）净流入珊瑚红=潜在抛压，净流出薄荷绿=提币囤币；USDC 净流入薄荷绿=资金进场
+            风险资产（BTC/ETH）净流入珊瑚红=潜在抛压，净流出薄荷绿=提币囤币；稳定币净流入薄荷绿=场内子弹增加、资金进场。标“实时”的卡片每 3 分钟读一次链上余额，其余来自 DeFiLlama（约每天一个点）
           </Text>
         </div>
         <Space wrap>
@@ -331,6 +331,7 @@ export default function ReservesPage() {
           const usdVal = card.current_balance && card.price_usd ? card.current_balance * card.price_usd : 0;
           const headlineColor = getToneColor(card.delta_short, card.is_stablecoin);
           const arbPulse = typeof card.extra?.arb_bridge2_usdc === "number" ? card.extra.arb_bridge2_usdc : null;
+          const stables = card.extra?.stable_breakdown as Record<string, number> | undefined;
           return (
             <div key={card.id} className={`cm-card cm-reserveCard ${card.is_anomaly ? "cm-reserveCard--anomaly" : ""}`}>
               <div className="cm-reserveTop">
@@ -371,6 +372,14 @@ export default function ReservesPage() {
                   {arbPulse != null ? `Arb实时 ${fmtUsdShort(arbPulse)}` : card.source_label}
                 </div>
               </div>
+              {stables && (
+                <div className="cm-muted" style={{ fontSize: 11, marginTop: 6 }}>
+                  {Object.entries(stables)
+                    .filter(([, v]) => v > 0)
+                    .map(([k, v]) => `${k} ${fmtUsdShort(v)}`)
+                    .join(" · ")}
+                </div>
+              )}
               {card.anomaly_reason && (
                 <div style={{ fontSize: 11, color: "var(--cm-warning)", marginTop: 6 }}>{card.anomaly_reason}</div>
               )}

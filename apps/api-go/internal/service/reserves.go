@@ -26,6 +26,7 @@ const (
 	binanceColdBTC  = "34xp4vRoCGJym3xR7yCVPFHoCNxv4Twseo"
 
 	reserveMaxHistoryDays = 95
+	reserveMaxChartPoints = 600 // live series log every 3 min; thin them before sending
 )
 
 type ReserveAssetDef struct {
@@ -55,6 +56,18 @@ var ReserveAssets = []ReserveAssetDef{
 		SourceLabel:        "DeFiLlama PoR",
 	},
 	{
+		ID:                 "binance_btc_cold",
+		Exchange:           "binance",
+		ExchangeName:       "币安 Binance",
+		Symbol:             "BTC",
+		Title:              "BTC 主冷钱包（实时）",
+		Unit:               "BTC",
+		CountUnit:          "枚",
+		IsStablecoin:       false,
+		DefaultThreshold1H: 3000.0,
+		SourceLabel:        "mempool.space 每 3 分钟",
+	},
+	{
 		ID:                 "binance_eth",
 		Exchange:           "binance",
 		ExchangeName:       "币安 Binance",
@@ -64,6 +77,18 @@ var ReserveAssets = []ReserveAssetDef{
 		CountUnit:          "枚",
 		IsStablecoin:       false,
 		DefaultThreshold1H: 25000.0,
+		SourceLabel:        "DeFiLlama PoR",
+	},
+	{
+		ID:                 "binance_stables",
+		Exchange:           "binance",
+		ExchangeName:       "币安 Binance",
+		Symbol:             "USD",
+		Title:              "稳定币存量（USDT+USDC+FDUSD）",
+		Unit:               "USD",
+		CountUnit:          "USD",
+		IsStablecoin:       true,
+		DefaultThreshold1H: 500000000.0,
 		SourceLabel:        "DeFiLlama PoR",
 	},
 	{
@@ -77,6 +102,18 @@ var ReserveAssets = []ReserveAssetDef{
 		IsStablecoin:       true,
 		DefaultThreshold1H: 30000000.0,
 		SourceLabel:        "Hyperliquid Bridge (Arb + L1)",
+	},
+	{
+		ID:                 "hl_usdc_arb",
+		Exchange:           "hyperliquid",
+		ExchangeName:       "Hyperliquid",
+		Symbol:             "USDC",
+		Title:              "USDC Arb 桥（实时）",
+		Unit:               "USDC",
+		CountUnit:          "USDC",
+		IsStablecoin:       true,
+		DefaultThreshold1H: 30000000.0,
+		SourceLabel:        "Arbitrum 链上 每 3 分钟",
 	},
 	{
 		ID:                 "hl_ubtc",
@@ -448,7 +485,7 @@ func (s *ReserveService) syncBinanceCEX(ctx context.Context) {
 	}
 	cutoff := time.Now().Unix() - reserveMaxHistoryDays*86400
 	rows := make([]reserveSnapRow, 0, len(resp.Tokens)*2)
-	var ethBreakdown map[string]float64
+	var ethBreakdown, stableBreakdown map[string]float64
 	for _, p := range resp.Tokens {
 		if p.Date < cutoff {
 			continue
@@ -465,6 +502,11 @@ func (s *ReserveService) syncBinanceCEX(ctx context.Context) {
 				"other_chains":     math.Round(ethOther*100) / 100,
 			}
 		}
+		usdt, usdc, fdusd := p.Tokens["USDT"], p.Tokens["USDC"], p.Tokens["FDUSD"]
+		if total := usdt + usdc + fdusd; total > 0 {
+			rows = append(rows, reserveSnapRow{AssetID: "binance_stables", TS: p.Date, Balance: total, Source: "defillama"})
+			stableBreakdown = map[string]float64{"USDT": math.Round(usdt), "USDC": math.Round(usdc), "FDUSD": math.Round(fdusd)}
+		}
 	}
 	if err := s.upsertSnapshots(ctx, rows); err != nil {
 		s.recordSync(ctx, src, false, err.Error())
@@ -472,6 +514,10 @@ func (s *ReserveService) syncBinanceCEX(ctx context.Context) {
 	}
 	if ethBreakdown != nil {
 		_ = s.upsertMeta(ctx, "binance_eth", nil, map[string]any{"eth_breakdown": ethBreakdown})
+	}
+	if stableBreakdown != nil {
+		one := 1.0
+		_ = s.upsertMeta(ctx, "binance_stables", &one, map[string]any{"stable_breakdown": stableBreakdown})
 	}
 	s.recordSync(ctx, src, true, "")
 }
@@ -487,6 +533,7 @@ func (s *ReserveService) syncLivePrices(ctx context.Context) {
 	if v, err := strconv.ParseFloat(mids["BTC"], 64); err == nil && v > 0 {
 		_ = s.upsertMeta(ctx, "hl_ubtc", &v, nil)
 		_ = s.upsertMeta(ctx, "binance_btc", &v, nil)
+		_ = s.upsertMeta(ctx, "binance_btc_cold", &v, nil)
 	}
 	if v, err := strconv.ParseFloat(mids["ETH"], 64); err == nil && v > 0 {
 		_ = s.upsertMeta(ctx, "hl_ueth", &v, nil)
@@ -494,6 +541,8 @@ func (s *ReserveService) syncLivePrices(ctx context.Context) {
 	}
 	one := 1.0
 	_ = s.upsertMeta(ctx, "hl_usdc", &one, nil)
+	_ = s.upsertMeta(ctx, "hl_usdc_arb", &one, nil)
+	_ = s.upsertMeta(ctx, "binance_stables", &one, nil)
 	s.recordSync(ctx, src, true, "")
 }
 
@@ -501,6 +550,7 @@ func (s *ReserveService) syncOnchainPulse(ctx context.Context) {
 	const src = "onchain_pulse"
 	okAny := false
 	var errs []string
+	var rows []reserveSnapRow // live readings kept as series, so 1H changes are real
 	nowTS := time.Now().Unix()
 
 	// Arbitrum Bridge2 USDC live balance via eth_call
@@ -525,6 +575,7 @@ func (s *ReserveService) syncOnchainPulse(ctx context.Context) {
 					"arb_bridge2_usdc": math.Round(fVal*100) / 100,
 					"pulse_ts":         nowTS,
 				})
+				rows = append(rows, reserveSnapRow{AssetID: "hl_usdc_arb", TS: nowTS, Balance: fVal, Source: "onchain"})
 				okAny = true
 			}
 		}
@@ -552,11 +603,17 @@ func (s *ReserveService) syncOnchainPulse(ctx context.Context) {
 			"primary_cold_btc":    math.Round(coldBTC*100) / 100,
 			"pulse_ts":            nowTS,
 		})
+		if coldBTC > 0 {
+			rows = append(rows, reserveSnapRow{AssetID: "binance_btc_cold", TS: nowTS, Balance: coldBTC, Source: "onchain"})
+		}
 		okAny = true
 	} else {
 		errs = append(errs, "btc:"+err.Error())
 	}
 
+	if err := s.upsertSnapshots(ctx, rows); err != nil {
+		errs = append(errs, "store:"+err.Error())
+	}
 	s.recordSync(ctx, src, okAny, strings.Join(errs, "; "))
 }
 
@@ -650,6 +707,19 @@ func findReferencePoint(points []ReservePoint, latestTS, targetAgoSec, maxDriftS
 		return best
 	}
 	return nil
+}
+
+// downsampleSeries keeps at most max points, evenly spaced, always keeping the last one.
+func downsampleSeries(points []ReservePoint, max int) []ReservePoint {
+	if len(points) <= max || max < 2 {
+		return points
+	}
+	step := float64(len(points)-1) / float64(max-1)
+	out := make([]ReservePoint, 0, max)
+	for i := 0; i < max; i++ {
+		out = append(out, points[int(math.Round(float64(i)*step))])
+	}
+	return out
 }
 
 func (s *ReserveService) GetDashboard(ctx context.Context, days int) (*ReserveDashboardPayload, error) {
@@ -760,6 +830,9 @@ func (s *ReserveService) GetDashboard(ctx context.Context, days int) (*ReserveDa
 			}
 			hrs := float64(shortSec) / 3600.0
 			switch {
+			case hrs < 0.75:
+				// Live series that are under an hour old: show the real span.
+				shortLabel = fmt.Sprintf("%d分钟", int(math.Round(hrs*60)))
 			case hrs < 1.5:
 				shortLabel = "1H"
 			case hrs < 20:
@@ -794,6 +867,7 @@ func (s *ReserveService) GetDashboard(ctx context.Context, days int) (*ReserveDa
 			}
 			series = points[start:]
 		}
+		series = downsampleSeries(series, reserveMaxChartPoints)
 
 		threshold := thresholds[asset.ID]
 		scale := float64(shortSec) / 3600.0
